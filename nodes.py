@@ -1,0 +1,332 @@
+"""Typed, demand-driven ComfyUI nodes for design visualisation."""
+import json
+import re
+from typing import NamedTuple
+
+from comfy_execution.graph import ExecutionBlocker
+from . import routing as routes
+from .render import restore_detail, roof_prompt, finish_prompt, guide_instruction
+from .instructions import prepare, finalize, figure_hint
+
+
+def port(kind="STRING", *, lazy=False, tip=""):
+    options = {"forceInput": True, "lazy": lazy}
+    if tip:
+        options["tooltip"] = tip
+    return kind, options
+
+
+def choice(value, labels):
+    """Use the first complete answer. Never search for a label inside a sentence."""
+    token = re.split(r"[。；，,：:\n.!！\s]+", str(value or "").strip(' \t\n\r\u3000"`“”*'), maxsplit=1)[0]
+    return token if token in labels else ""
+
+
+class ReviewInput(NamedTuple):
+    original: dict
+    mode: str
+
+
+class Scene(NamedTuple):
+    original: dict
+    data: dict
+    unfinished: bool
+    plan: routes.Plan
+
+
+class RenderPlan(NamedTuple):
+    slot: int
+    reference_check: int
+    data: dict
+
+
+class ArcNode:
+    CATEGORY = "arc-tools / 建筑可视化"
+    FUNCTION = "run"
+
+
+class ArcDesignInput(ArcNode):
+    DESCRIPTION = "读取场景分类结果，结合底图选择复核问题。手动指定设计类型时跳过自动分类。"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "target": (list(routes.TARGETS), {"tooltip": "自动读取分类结果，或手动指定场景和模板。"}),
+            "preparation": (list(routes.PREPS), {"tooltip": "手动模式下选择原图、草图补形或精细线稿清理。实景照片和其他类型始终使用原图。"}),
+            "image": port("IMAGE", tip="未经清稿的原始底图。"),
+            "classification": port(lazy=True, tip="上游模型输出的 JSON 字符串，包含线稿类型、细分类型、设计类型和视角类型。"),
+            "color": port(tip="用于区分彩色室内照片、模型与线稿的提问。"),
+            "ink": port(tip="用于区分黑白照片与描边线稿的提问。"),
+            "space": port(tip="用于区分室内、露天庭院与建筑外观的提问。"),
+            "view": port(tip="用于区分景观、鸟瞰与建筑人视的提问。"),
+            "volume": port(tip="用于判断体块模型空间和视角的提问。"),
+            "site": port(tip="用于区分待建与已建场地的提问。"),
+        }}
+
+    RETURN_TYPES = ("ARC_REVIEW", "STRING", "STRING")
+    RETURN_NAMES = ("复核任务", "复核问题", "分类原文")
+
+    def check_lazy_status(self, target, classification=None, **kw):
+        return ["classification"] if target == routes.TARGETS[0] and classification is None else []
+
+    def run(self, target, preparation, image, color, ink, space, view, volume, site, classification=None):
+        data = routes.classify(classification, target, preparation)
+        mode = routes.review_mode(data, routes.image_hint(image, data))
+        questions = {"彩色室内": color, "黑白描边": ink, "室内与庭院": space,
+                     "建筑视角": view, "独立模型视角": view, "体块空间": volume, "场地完成度": site}
+        raw = classification if target == routes.TARGETS[0] else json.dumps(data, ensure_ascii=False)
+        return ReviewInput(data, mode), questions.get(mode, ""), raw
+
+
+def review_answer(mode, raw):
+    if mode == "室内与庭院" and choice(raw, ("外观",)):
+        return "建筑"
+    if mode == "建筑视角":
+        view = choice(raw, ("A", "B", "C"))
+        if view:
+            return {"A": "景观", "B": "鸟瞰", "C": "人视"}[view]
+    valid = ("房间", "室内", "庭院", "建筑", "人视", "鸟瞰", "景观", "模", "线", "线稿", "模型", "照", "照片", "待建", "建成")
+    return choice(raw, valid)
+
+
+class ArcSceneReview(ArcNode):
+    DESCRIPTION = "根据视觉模型的简短回答复核场景、视角和图像来源，并为建筑人视选择立面复核问题。"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "task": port("ARC_REVIEW", tip="场景分类节点输出的复核任务。"),
+            "review": port(lazy=True, tip="视觉模型对复核问题的简短回答。"),
+            "source": port(lazy=True, tip="图像来源判断，填写“实拍”或“表现图”。"),
+            "garden": port(lazy=True, tip="建筑人视复核。回答“园门”时转为景观。"),
+            "original": port("IMAGE", tip="用于分析开口与窗框分布的原始底图。"),
+            "model_query": port(tip="判断模型立面完成度的提问。"),
+            "sketch_query": port(tip="判断手绘立面实体与开口的提问。"),
+            "frame_query": port(tip="判断密集线条是否构成连续窗框的提问。"),
+        }}
+
+    RETURN_TYPES = ("ARC_SCENE", "STRING", "STRING", "STRING", "STRING")
+    RETURN_NAMES = ("场景", "复核说明", "初步分流", "细分类型", "立面复核问题")
+
+    @staticmethod
+    def garden_review(task, answer):
+        return (task.mode == "建筑视角" and answer == "人视"
+                and task.original.get("细分类型") != "手绘草图")
+
+    def check_lazy_status(self, task, review=None, source=None, garden=None, **kwargs):
+        if task.mode != "沿用初判" and review is None:
+            return ["review"]
+        answer = review_answer(task.mode, review)
+        if self.garden_review(task, answer) and garden is None:
+            return ["garden"]
+        if source is None and routes.needs_source(task.original, task.mode, answer):
+            return ["source"]
+        return []
+
+    def run(self, task, original, model_query, sketch_query, frame_query, review=None, source=None, garden=None):
+        answer = review_answer(task.mode, review)
+        if self.garden_review(task, answer) and choice(garden, ("园门",)):
+            answer = "景观"
+        actual, note, undone = routes.review(task.original, task.mode, answer, choice(source, ("实拍", "表现图")))
+        plan = routes.plan(actual)
+        if task.mode != "沿用初判":
+            note = f"{task.mode} · {answer or '无有效短答'} → {note}"
+        query = model_query
+        if plan.facade and plan.clean:
+            repeated = routes.repeated_frames(original)
+            query = frame_query if repeated else sketch_query
+            note += " · 复核成排窗框" if repeated else " · 复核实体与开口"
+        return Scene(task.original, actual, undone, plan), note, plan.status, plan.level, query
+
+
+class ArcSketchInput(ArcNode):
+    DESCRIPTION = "向清稿分支发送手绘底图、系统提示词和编辑任务。其他图像类型跳过该分支。"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"scene": port("ARC_SCENE"), "original": port("IMAGE"),
+                             "sketch": port(tip="用于草图补形的系统提示词。"),
+                             "linework": port(tip="用于清理精细线稿的系统提示词。")}}
+
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
+    RETURN_NAMES = ("仅手绘", "清稿系统词", "本次任务")
+
+    def run(self, scene, original, sketch, linework):
+        p = scene.plan
+        if not p.clean:
+            # Block downstream cleanup outputs for non-sketch inputs.
+            return (ExecutionBlocker(None),) * 3
+        return original, (linework if p.detail else sketch), p.task
+
+
+class ArcSketchRestore(ArcNode):
+    DESCRIPTION = "草图直接采用补形结果。精细线稿对照清稿图局部修复原稿，保留主要轮廓和原图分辨率。"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"scene": port("ARC_SCENE"), "original": port("IMAGE"),
+                             "generated": port("IMAGE", tip="外部图像编辑分支生成的清稿图。批量处理时可共用一张清稿图。")}}
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("清稿结果",)
+
+    def run(self, scene, original, generated):
+        return (restore_detail(original, generated, scene.plan.level, scene.plan.design),)
+
+
+class ArcDesignImage(ArcNode):
+    DESCRIPTION = "手绘场景使用清稿结果，其他场景直接传递原始底图。仅在需要清稿时请求对应图像。"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"scene": port("ARC_SCENE"), "original": port("IMAGE"), "cleaned": port("IMAGE", lazy=True)}}
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("渲染底图",)
+
+    def check_lazy_status(self, scene, cleaned=None, **kw):
+        return ["cleaned"] if scene.plan.clean and cleaned is None else []
+
+    def run(self, scene, original, cleaned=None):
+        return (cleaned if scene.plan.clean else original,)
+
+
+class ArcFacadeRoute(ArcNode):
+    DESCRIPTION = "为场景选择提示词模板。建筑人视先判断立面完成度，建筑体块再区分单体和共用裙房的塔群。"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "scene": port("ARC_SCENE"),
+            "facade": port(lazy=True, tip="基于原稿判断立面类型，接受建筑精模、建筑体块、DETAIL 或 MASS。"),
+            "towers": port(lazy=True, tip="体块组合判断。楼群使用共用裙房模板，单体、双塔和其他使用常规模板。"),
+        }}
+
+    RETURN_TYPES = ("ARC_RENDER", "STRING")
+    RETURN_NAMES = ("成图方案", "实际分流")
+
+    @staticmethod
+    def facade_type(answer):
+        key = choice(answer, ("建筑体块", "建筑精模", "MASS", "DETAIL"))
+        return {"MASS": "建筑体块", "DETAIL": "建筑精模"}.get(key, key)
+
+    def check_lazy_status(self, scene, facade=None, towers=None):
+        if scene.plan.facade and facade is None:
+            return ["facade"]
+        if towers is None and routes.needs_tower(scene.data, self.facade_type(facade)):
+            return ["towers"]
+        return []
+
+    def run(self, scene, facade=None, towers=None):
+        label = self.facade_type(facade)
+        group = choice(towers, ("楼群", "单体", "双塔", "其他"))
+        slot, ref, title = routes.resolve(scene.original, scene.data, label, group, scene.unfinished)
+        return RenderPlan(slot, ref, scene.data), title
+
+
+TEMPLATES = {
+    "architecture": "建筑精模", "massing": "建筑体块", "interior": "室内",
+    "landscape": "景观", "aerial": "鸟瞰", "podium": "塔群共用裙房",
+    "courtyard": "围合庭院", "photo": "实景照片", "built_garden": "已建景观",
+    "unfinished_garden": "待建场地补植",
+}
+SLOTS = tuple(TEMPLATES)
+
+
+class ArcDesignBrief(ArcNode):
+    DESCRIPTION = "选取场景模板，按需加入参考屋顶或底图人物信息，并为文本生成节点整理系统提示词和用户要求。"
+
+    @staticmethod
+    def check_people(plan, people_mode):
+        return (people_mode == "识别底图人物" and plan.slot in (0, 1, 2, 3, 5, 6)
+                and plan.data.get("线稿类型") != "其他")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "plan": port("ARC_RENDER"),
+            "request": port(tip="用户希望优先实现的修改。留空时沿用场景模板。"),
+            **{k: port(lazy=True, tip=f"{label}的系统提示词模板。") for k, label in TEMPLATES.items()},
+            "roof": port(lazy=True, tip="参考图屋顶判断，填写“绿顶”或“无绿顶”。"),
+            "figures": port(lazy=True, tip="人物检测置信度的 JSON 数组，顺序与 boxes 一致。"),
+            "boxes": port(lazy=True, tip="人物检测框的 JSON 数组，每项为原图像素坐标 [左, 上, 右, 下]。"),
+            "original": port("IMAGE", tip="人物检测所使用的原始底图。"),
+            "people_mode": (["识别底图人物", "沿用原分支"],
+                            {"tooltip": "使用上游检测结果补充近中景人物指令，或仅沿用模板中的人物描述。"}),
+        }}
+
+    RETURN_TYPES = ("STRING", "STRING", "STRING")
+    RETURN_NAMES = ("最终系统词", "用户要求", "人物复核")
+
+    def check_lazy_status(self, plan, people_mode, **kwargs):
+        names = [SLOTS[plan.slot]]
+        if plan.reference_check == 1:
+            names.append("roof")
+        if self.check_people(plan, people_mode):
+            names.extend(("figures", "boxes"))
+        return [n for n in names if kwargs.get(n) is None]
+
+    def run(self, plan, request, people_mode, **kwargs):
+        template = kwargs[SLOTS[plan.slot]]
+        if plan.reference_check == 1:
+            template = roof_prompt(template, choice(kwargs["roof"], ("绿顶", "无绿顶")))
+        hint = ""
+        if self.check_people(plan, people_mode):
+            hint = figure_hint(kwargs.get("figures"), request, kwargs.get("boxes"), kwargs.get("original"))
+        system, user = prepare(template, request, plan.slot, hint)
+        return system, user, hint
+
+
+class ArcRenderPrompt(ArcNode):
+    DESCRIPTION = "结合底图、参考图与场景信息整理绘图提示词，输出供颜色匹配节点使用的强度值。"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "plan": port("ARC_RENDER"),
+            "generated": port(tip="文本生成节点输出的绘图提示词。"),
+            "original": port("IMAGE", tip="用于判断构图、视域和线条的原始底图。"),
+            "reference": port("IMAGE", tip="提供色彩、光照和材质信息的风格参考图。"),
+            "ceiling": port(lazy=True, tip="室内体块使用的参考顶棚描述。没有可见顶棚时填写 NONE。"),
+            "request": port(tip="与场景模板节点共用的用户原始要求。"),
+            "figures": port(tip="场景模板节点输出的“人物复核”文本。"),
+        }}
+
+    RETURN_TYPES = ("STRING", "FLOAT")
+    RETURN_NAMES = ("实际绘图词", "调色强度")
+
+    def check_lazy_status(self, plan, ceiling=None, **kwargs):
+        return ["ceiling"] if plan.reference_check == 2 and ceiling is None else []
+
+    def run(self, plan, generated, original, reference, request, figures, ceiling=None):
+        text, mix = finish_prompt(generated, plan.slot, plan.data, original, reference,
+                                  ceiling or "", request, figures)
+        text = finalize(text, plan.slot, plan.data, request, figures)
+        if plan.slot in (3, 6):
+            text = guide_instruction(original, plan.data, request, text) + text
+        return text, float(mix)
+
+
+class ArcRenderQuality(ArcNode):
+    DESCRIPTION = "输出采样步数整数。将输出连接到采样器的 steps 输入。"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"quality": (["正式出图 · 16 步", "快速预览 · 12 步"],
+                                         {"tooltip": "切换采样步数，图像尺寸和其他采样参数由下游节点设置。"})}}
+    RETURN_TYPES = ("INT",)
+    RETURN_NAMES = ("末次采样步数",)
+
+    def run(self, quality):
+        return (12 if quality == "快速预览 · 12 步" else 16,)
+
+
+NODES = {
+    ArcDesignInput: "场景分类", ArcSceneReview: "场景复核",
+    ArcSketchInput: "手绘清稿任务", ArcSketchRestore: "线稿细节保护",
+    ArcDesignImage: "渲染底图选择", ArcFacadeRoute: "场景与立面分流",
+    ArcDesignBrief: "场景模板与用户要求", ArcRenderPrompt: "绘图提示词与调色",
+    ArcRenderQuality: "采样步数",
+}
+NODE_CLASS_MAPPINGS = {cls.__name__: cls for cls in NODES}
+NODE_DISPLAY_NAME_MAPPINGS = {cls.__name__: "Arc · " + name for cls, name in NODES.items()}

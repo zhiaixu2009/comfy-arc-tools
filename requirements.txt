@@ -1,0 +1,6 @@
+# Reuse the PyTorch and NumPy packages installed with ComfyUI.
+torch
+numpy
+
+# Only one OpenCV distribution should provide cv2 in this environment.
+opencv-python-headless>=4.5.4.60
