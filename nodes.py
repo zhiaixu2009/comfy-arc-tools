@@ -7,6 +7,9 @@ from comfy_execution.graph import ExecutionBlocker
 from . import routing as routes
 from .render import restore_detail, roof_prompt, finish_prompt, guide_instruction
 from .instructions import prepare, finalize, figure_hint
+from .presets import PRESETS
+from .reference import prepare_reference
+from .style import select, is_gradient
 
 
 def port(kind="STRING", *, lazy=False, tip=""):
@@ -32,12 +35,14 @@ class Scene(NamedTuple):
     data: dict
     unfinished: bool
     plan: routes.Plan
+    frames: bool = False
 
 
 class RenderPlan(NamedTuple):
     slot: int
     reference_check: int
     data: dict
+    frames: bool = False
 
 
 class ArcNode:
@@ -132,11 +137,12 @@ class ArcSceneReview(ArcNode):
         if task.mode != "沿用初判":
             note = f"{task.mode} · {answer or '无有效短答'} → {note}"
         query = model_query
+        repeated = False
         if plan.facade and plan.clean:
             repeated = routes.repeated_frames(original)
             query = frame_query if repeated else sketch_query
             note += " · 复核成排窗框" if repeated else " · 复核实体与开口"
-        return Scene(task.original, actual, undone, plan), note, plan.status, plan.level, query
+        return Scene(task.original, actual, undone, plan, repeated), note, plan.status, plan.level, query
 
 
 class ArcSketchInput(ArcNode):
@@ -221,7 +227,7 @@ class ArcFacadeRoute(ArcNode):
         label = self.facade_type(facade)
         group = choice(towers, ("楼群", "单体", "双塔", "其他"))
         slot, ref, title = routes.resolve(scene.original, scene.data, label, group, scene.unfinished)
-        return RenderPlan(slot, ref, scene.data), title
+        return RenderPlan(slot, ref, scene.data, scene.frames), title
 
 
 TEMPLATES = {
@@ -266,15 +272,124 @@ class ArcDesignBrief(ArcNode):
             names.extend(("figures", "boxes"))
         return [n for n in names if kwargs.get(n) is None]
 
-    def run(self, plan, request, people_mode, **kwargs):
-        template = kwargs[SLOTS[plan.slot]]
-        if plan.reference_check == 1:
-            template = roof_prompt(template, choice(kwargs["roof"], ("绿顶", "无绿顶")))
-        hint = ""
+    def people_hint(self, plan, request, people_mode, kwargs):
         if self.check_people(plan, people_mode):
-            hint = figure_hint(kwargs.get("figures"), request, kwargs.get("boxes"), kwargs.get("original"))
+            return figure_hint(kwargs.get("figures"), request, kwargs.get("boxes"), kwargs.get("original"))
+        return ""
+
+    @staticmethod
+    def brief(plan, request, template, hint, roof):
+        if plan.reference_check == 1:
+            template = roof_prompt(template, choice(roof, ("绿顶", "无绿顶")))
         system, user = prepare(template, request, plan.slot, hint)
         return system, user, hint
+
+    def run(self, plan, request, people_mode, **kwargs):
+        hint = self.people_hint(plan, request, people_mode, kwargs)
+        return self.brief(plan, request, kwargs[SLOTS[plan.slot]], hint, kwargs.get("roof"))
+
+
+class ArcAdaptiveBrief(ArcDesignBrief):
+    DESCRIPTION = "按场景读取模板和必要的视觉短答，统一反推、取样与绘图要求。可选输入留空时跳过对应复核。"
+    GROUPS = ("architecture", "massing", "spaces", "spaces", "spaces", "massing",
+              "spaces", "photos", "photos", "photos")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        common = super().INPUT_TYPES()["required"]
+        return {"required": {k: common[k] for k in ("plan", "request", "original", "people_mode")},
+                "optional": {
+                    **{k: port("ARC_TEMPLATES", lazy=True, tip=title) for k, title in (
+                        ("architecture", "建筑精模模板组"), ("massing", "建筑体块模板组"),
+                        ("spaces", "室内、景观与鸟瞰模板组"), ("photos", "实景照片模板组"))},
+                    "sketch_notes": port("ARC_GUIDANCE", lazy=True, tip="手绘与线稿补充词组。"),
+                    "street_notes": port("ARC_GUIDANCE", lazy=True, tip="街景与首层补充词组。"),
+                    "survey": port(lazy=True, tip="底图清稿记录，仅用于手绘草图。"),
+                    "gradient": port(lazy=True, tip="跨楼层色彩渐变判断，回答渐变或其他。"),
+                    "street": port(lazy=True, tip="参考图地面配景，例如人有 车无 树有。"),
+                    "night": port(lazy=True, tip="夜间照明判断，回答夜景或其他。"),
+                    **{k: common[k] for k in ("roof", "figures", "boxes")},
+                }}
+
+    RETURN_TYPES = ArcDesignBrief.RETURN_TYPES + ("ARC_STYLE", "STRING")
+    RETURN_NAMES = ArcDesignBrief.RETURN_NAMES + ("参考策略", "选词说明")
+
+    def check_lazy_status(self, plan, request, people_mode, **kw):
+        # Unconnected optional ports are absent. Connected lazy ports start as None.
+        names = [self.GROUPS[plan.slot]]
+        level = plan.data.get("细分类型") or "精细模型"
+        if self.check_people(plan, people_mode):
+            names.extend(("figures", "boxes"))
+        if plan.reference_check == 1:
+            names.append("roof")
+        if plan.slot == 0 and not request.strip():
+            names.append("night")
+        if plan.slot in (1, 2, 4) and level in ("手绘草图", "精细线稿"):
+            names.append("sketch_notes")
+        if plan.slot == 2 and level == "手绘草图":
+            names.append("survey")
+        if plan.slot == 1:
+            names.append("gradient")
+            if not request.strip():
+                names.append("street_notes")
+            pending = [k for k in names if k in kw and kw[k] is None]
+            if pending:
+                return pending
+            hint = self.people_hint(plan, request, people_mode, kw)
+            plain = not is_gradient(kw.get("gradient"))
+            if plain and level == "手绘草图" and not request.strip():
+                names.append("survey")
+            if ((plain and level == "精细模型") or
+                    (level != "精细线稿" and not request.strip() and not hint.strip())):
+                names.append("street")
+        return [k for k in names if k in kw and kw[k] is None]
+
+    def run(self, plan, request, people_mode, **kw):
+        hint = self.people_hint(plan, request, people_mode, kw)
+        group = self.GROUPS[plan.slot]
+        template, style = select(
+            plan, SLOTS[plan.slot], kw.get(group) or {}, request, hint,
+            survey=kw.get("survey"), gradient=kw.get("gradient"), street=kw.get("street"),
+            night=kw.get("night"), sketch_notes=kw.get("sketch_notes"), street_notes=kw.get("street_notes"))
+        result = self.brief(plan, request, template, hint, kw.get("roof"))
+        label = {"night": "夜景", "frames": "成排窗框", "gradient": "渐变立面",
+                 "openings": "已有开口"}.get(style.template, "常规")
+        parts = [TEMPLATES[SLOTS[plan.slot]], label]
+        if plan.data.get("线稿类型") == "手绘线稿":
+            parts.append(plan.data["细分类型"])
+        if request.strip():
+            parts.append("人工要求优先")
+        if hint:
+            parts.append("底图人物")
+        parts.append("局部取样" if style.crop else "完整参考")
+        note = " · ".join(parts)
+        return (*result, style, note)
+
+
+class ArcReferenceViews(ArcNode):
+    DESCRIPTION = "分别从原始参考图准备视觉分析图和采样图。可按参考策略自动选择，或手动指定尺寸与处理方式。"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        def edge(default):
+            return ("INT", {"default": default, "min": 64, "max": 8192, "step": 8})
+        return {"required": {
+            "base": port("IMAGE", tip="需要匹配宽高的渲染底图。"),
+            "reference": port("IMAGE", tip="原始参考图。调色时直接使用该原图。"),
+            "vision": (["自动", "原图", "等比补黑边"],),
+            "sampling": (["自动", "原图", "中上部取样"],),
+            "detail_edge": edge(448), "massing_edge": edge(768), "default_edge": edge(1024),
+        }, "optional": {"style": port("ARC_STYLE", tip="未连接时，自动模式保留原图和通用长边。")}}
+
+    RETURN_TYPES = ("IMAGE", "IMAGE", "INT")
+    RETURN_NAMES = ("反推参考", "采样参考", "采样参考长边")
+
+    def run(self, base, reference, vision, sampling, detail_edge, massing_edge, default_edge, style=None):
+        slot = style.slot if style else None
+        edge = {0: detail_edge, 1: massing_edge}.get(slot, default_edge)
+        pad = bool(style and style.pad) if vision == "自动" else vision == "等比补黑边"
+        crop = bool(style and style.crop) if sampling == "自动" else sampling == "中上部取样"
+        return (*prepare_reference(base, reference, pad, crop, edge), edge)
 
 
 class ArcRenderPrompt(ArcNode):
@@ -290,7 +405,7 @@ class ArcRenderPrompt(ArcNode):
             "ceiling": port(lazy=True, tip="室内体块使用的参考顶棚描述。没有可见顶棚时填写 NONE。"),
             "request": port(tip="与场景模板节点共用的用户原始要求。"),
             "figures": port(tip="场景模板节点输出的“人物复核”文本。"),
-        }}
+        }, "optional": {"style": port("ARC_STYLE", tip="接入自适应选词的参考策略，按原稿和参考证据补充绘图词。")}}
 
     RETURN_TYPES = ("STRING", "FLOAT")
     RETURN_NAMES = ("实际绘图词", "调色强度")
@@ -298,12 +413,16 @@ class ArcRenderPrompt(ArcNode):
     def check_lazy_status(self, plan, ceiling=None, **kwargs):
         return ["ceiling"] if plan.reference_check == 2 and ceiling is None else []
 
-    def run(self, plan, generated, original, reference, request, figures, ceiling=None):
+    def run(self, plan, generated, original, reference, request, figures, ceiling=None, style=None):
         text, mix = finish_prompt(generated, plan.slot, plan.data, original, reference,
                                   ceiling or "", request, figures)
         text = finalize(text, plan.slot, plan.data, request, figures)
         if plan.slot in (3, 6):
             text = guide_instruction(original, plan.data, request, text) + text
+        if style is not None:
+            if style.slot != plan.slot:
+                raise ValueError("请将参考策略与成图方案接到同一个场景分支。")
+            text = style.complete(text)
         return text, float(mix)
 
 
@@ -327,6 +446,8 @@ NODES = {
     ArcDesignImage: "渲染底图选择", ArcFacadeRoute: "场景与立面分流",
     ArcDesignBrief: "场景模板与用户要求", ArcRenderPrompt: "绘图提示词与调色",
     ArcRenderQuality: "采样步数",
+    ArcAdaptiveBrief: "自适应选词与参考策略", ArcReferenceViews: "双路参考图",
+    **PRESETS,
 }
 NODE_CLASS_MAPPINGS = {cls.__name__: cls for cls in NODES}
 NODE_DISPLAY_NAME_MAPPINGS = {cls.__name__: "Arc · " + name for cls, name in NODES.items()}
