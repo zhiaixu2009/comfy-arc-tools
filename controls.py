@@ -1,0 +1,99 @@
+"""Legacy input choices and typed manual overrides for design workflows."""
+import json
+
+
+ENHANCEMENT = {"自动": -1, "高": 1024, "中": 512, "低": 256}
+CORRECTION = {"自动": -1.0, "高": 0.7, "中": 0.5, "低": 0.3}
+DESIGNS = {"自动识别": -1, "建筑设计": 0, "室内设计": 1, "景观设计": 2, "规划设计": 3}
+DRAWINGS = {"自动识别": -1, "手绘线稿": 0, "体块线稿": 1, "精细线稿": 2, "真实照片": 3}
+
+
+def values(enhancement, correction, design_type, drawing_type):
+    control = {"design_type": DESIGNS[design_type], "drawing_type": DRAWINGS[drawing_type]}
+    return ENHANCEMENT[enhancement], CORRECTION[correction], json.dumps(control)
+
+
+def parse(control):
+    """Keep valid fields even if a different dimension is missing or invalid."""
+    if isinstance(control, str) and control.strip():
+        try:
+            control = json.loads(control)
+        except (ValueError, RecursionError):
+            return -1, -1
+    if not isinstance(control, dict):
+        return -1, -1
+
+    def code(key, label, choices):
+        value = control.get(key, control.get(label))
+        if type(value) is int and value in choices.values():
+            return value
+        if isinstance(value, str):
+            name = value.strip()
+            if name in ("0", "1", "2", "3"):
+                return int(name)
+            return choices.get(name, -1)
+        return -1
+    return code("design_type", "底图设计类型", DESIGNS), code("drawing_type", "底图线稿类型", DRAWINGS)
+
+
+def color_strength(automatic, manual):
+    if manual <= -1:
+        return float(automatic)
+    return max(0.0, min(1.0, float(manual)))
+
+
+def scaled_edge(preset, similarity, medium, high):
+    if not 0 <= medium < high <= 1:
+        raise ValueError("相似度阈值需满足 0 ≤ 中档 < 高档 ≤ 1。")
+    if similarity < medium:
+        return max(128, preset), "低"
+    divisor, label = (4, "高") if similarity >= high else (2, "中")
+    # Round to the nearest multiple of 16. Halfway values go up.
+    return max(128, ((preset + 8 * divisor) // (16 * divisor)) * 16), label
+
+
+def project_constants(request):
+    """Keep independent control changes out of unrelated ComfyUI cache keys.
+
+    Only project literal menu choices on direct Arc connections in the submitted
+    execution graph. Leave live connections and saved workflow data untouched.
+    """
+    graph = request.get("prompt") if isinstance(request, dict) else None
+    if not isinstance(graph, dict):
+        return request
+    constants = {}
+    for key, node in graph.items():
+        if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+            return request
+        if node.get("class_type") == "ArcInputControl":
+            try:
+                constants[key] = values(**node["inputs"])
+            except (KeyError, TypeError):
+                # Linked widgets or unknown selections need normal host validation.
+                continue
+    if not constants:
+        return request
+
+    ports = {"ArcDesignInput": ("manual_control", 2), "ArcReferenceViews": ("manual_edge", 0),
+             "ArcRenderPrompt": ("manual_color_strength", 1)}
+    for key, node in graph.items():
+        port = ports.get(node.get("class_type"))
+        if not port:
+            continue
+        name, index = port
+        source = node["inputs"].get(name)
+        if (not isinstance(source, list) or len(source) != 2 or source[1] != index
+                or not isinstance(source[0], str) or source[0] not in constants):
+            continue
+        value = constants[source[0]][index]
+        if index == 1 and value >= 0:
+            # If only the final ColorMatch reads this constant, its value has
+            # no effect on the prompt output that feeds the diffusion sampler.
+            readers = [(other, field) for other in graph.values()
+                       for field, link in other.get("inputs", {}).items() if link == [key, 1]]
+            if readers and all(n.get("class_type") == "ColorMatch" and f == "strength" for n, f in readers):
+                for reader, field in readers:
+                    reader["inputs"][field] = value
+                value = -1.0
+        node["inputs"][name] = value
+    return request

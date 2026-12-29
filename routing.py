@@ -32,6 +32,9 @@ TARGETS = ("自动识别", *_MANUAL)
 PREPS = ("直接使用底图", "手绘草图 · 补形", "精细线稿 · 清稿")
 _INITIAL = ("建筑人视精模", "建筑人视体块", "手绘", "室内", "鸟瞰", "景观", "实景照片", "其他")
 _PHOTO_MODES = ("彩色室内", "黑白描边")
+_DESIGNS = (("建筑", "人视"), ("室内", "人视"), ("景观", "人视"), ("建筑", "鸟瞰"))
+_DRAWINGS = (("手绘线稿", "手绘草图"), ("SU模型线稿", "体块模型"),
+             ("SU模型线稿", "精细模型"), ("照片底图", "实景照片"))
 
 
 def _label(value):
@@ -92,6 +95,76 @@ def classify(raw, target="自动识别", prep="直接使用底图"):
                 视角类型="人视", 兜底原因=error)
 
 
+def needs_classification(target, design, drawing, prep=None):
+    """Read the model only for a missing dimension or an unresolved sketch subtype."""
+    if drawing == 0:
+        return not (target in _MANUAL and classify(None, target, prep)["线稿类型"] == "手绘线稿")
+    return target == TARGETS[0] and (design == -1 or drawing == -1)
+
+
+def classify_controlled(raw, target, prep, design, drawing):
+    """Merge each dimension independently: external choice, local target, then model."""
+    if design == drawing == -1:
+        return classify(raw, target, prep)
+
+    obj = {k: v.strip() if isinstance(v, str) else v for k, v in _read_object(raw).items() if k in _FIELDS}
+    local = classify(None, target, prep) if target in _MANUAL else None
+    if local:
+        pair = local["设计类型"], local["视角类型"]
+        if design == -1:
+            design = _DESIGNS.index(pair)
+        if drawing == -1:
+            if _DESIGNS[design] == pair:
+                # Keep local refinements such as a courtyard or a podium.
+                local["底图控制"] = dict(design_type=design, drawing_type=-1)
+                return local
+            drawing = (0 if local["线稿类型"] == "手绘线稿" else
+                       _DRAWINGS.index((local["线稿类型"], local["细分类型"])))
+
+    if design >= 0:
+        space, view = _DESIGNS[design]
+    else:
+        space, view = obj.get("设计类型"), obj.get("视角类型")
+        if space not in ("建筑", "室内", "景观"):
+            space = "建筑"
+        if view not in ("人视", "鸟瞰"):
+            view = "人视"
+
+    if drawing == -1:
+        # Supply only the missing medium. Invalid design fields must not mask it.
+        scene = classify(dict(线稿类型=obj.get("线稿类型"), 细分类型=obj.get("细分类型"),
+                              设计类型=space, 视角类型=view))
+        if scene["线稿类型"] == "其他":
+            drawing = 2
+    if drawing >= 0:
+        kind, level = _DRAWINGS[drawing]
+        if drawing == 0:
+            source = local if local and local["线稿类型"] == kind else obj
+            if source.get("细分类型") == "精细线稿" or source.get("线稿类型") == "精细线稿":
+                level = "精细线稿"
+        scene = dict(线稿类型=kind, 细分类型=level, 设计类型=space, 视角类型=view)
+    scene["底图控制"] = dict(design_type=design, drawing_type=drawing)
+    return scene
+
+
+def _design_locked(scene):
+    return scene.get("底图控制", {}).get("design_type", -1) >= 0
+
+
+def _facade_override(scene):
+    if scene["设计类型"] != "建筑" or scene["视角类型"] != "人视":
+        return ""
+    code = scene.get("底图控制", {}).get("drawing_type")
+    return {1: "建筑体块", 2: "建筑精模"}.get(code, "")
+
+
+def _use_photo_template(scene):
+    # Interior and planning controls use the original photograph with their own
+    # spatial templates. Automatic-only classification retains its photo route.
+    return scene["细分类型"] == "实景照片" and not (
+        "底图控制" in scene and (scene["视角类型"] == "鸟瞰" or scene["设计类型"] == "室内"))
+
+
 def review_mode(scene, image_hint=""):
     """Choose a single visual review. Source confirmation is a separate gate."""
     kind, level, design, view = (scene.get(k) for k in _FIELDS)
@@ -102,7 +175,7 @@ def review_mode(scene, image_hint=""):
             return "场地完成度"
         if design == "室内" and image_hint != "灰度照片":
             return "黑白描边" if image_hint == "黑白描边" else "彩色室内"
-    if kind in ("SU模型线稿", "手绘线稿"):
+    if kind in ("SU模型线稿", "手绘线稿") and not _design_locked(scene):
         if image_hint == "独立模型视角":
             return image_hint
         if design == "室内":
@@ -201,14 +274,15 @@ def review(scene, mode, answer="", source=""):
         return data, "手动指定 · " + scene["手动选择"], False
     answer = _label(answer)
     note = "沿用初判"
-    if mode in _PHOTO_MODES and answer in ("模", "模型", "线", "线稿"):
+    if (mode in _PHOTO_MODES and answer in ("模", "模型", "线", "线稿")
+            and scene.get("底图控制", {}).get("drawing_type", -1) < 0):
         if answer in ("模", "模型"):
             data.update(线稿类型="SU模型线稿", 细分类型="精细模型")
             note = "确认视口模型"
         else:
             data.update(线稿类型="手绘线稿", 细分类型="精细线稿")
             note = "确认精细线稿"
-    elif mode in (*_PHOTO_MODES, "室内与庭院", "建筑视角", "体块空间", "独立模型视角"):
+    elif not _design_locked(scene) and mode in (*_PHOTO_MODES, "室内与庭院", "建筑视角", "体块空间", "独立模型视角"):
         if answer == "鸟瞰":
             data.update(设计类型="建筑", 视角类型="鸟瞰")
             note = "俯看屋顶或场地 · 进入鸟瞰"
@@ -260,7 +334,7 @@ def plan(scene):
     facade = False
     if kind == "其他":
         index = 7
-    elif kind == "照片底图" and level == "实景照片":
+    elif kind == "照片底图" and _use_photo_template(scene):
         index = 6
     elif view == "鸟瞰":
         index = 4
@@ -270,7 +344,7 @@ def plan(scene):
         index = 5
     else:
         index = int(level == "体块模型")
-        facade = not scene.get("手动选择")
+        facade = not scene.get("手动选择") and not _facade_override(scene)
     task = ""
     if clean:
         index = 2
@@ -289,18 +363,22 @@ def plan(scene):
 
 
 def needs_tower(scene, facade=""):
+    forced = _facade_override(scene)
+    if forced:
+        return forced == "建筑体块"
     return _label(facade) == "建筑体块" and plan(scene).facade
 
 
 def resolve(original, scene, facade="", tower="", unfinished=False):
     """Return prompt slot, reference check (0 none, 1 roof, 2 ceiling), status."""
     manual = original.get("手动选择")
+    facade = _facade_override(scene) or facade
     if manual:
         slot = _MANUAL[manual][0]
         note = f"手动 · {manual}"
     elif scene["线稿类型"] == "其他":
         slot, note = 0, "其他 · 未识别分类 → 建筑精模"
-    elif scene["细分类型"] == "实景照片":
+    elif _use_photo_template(scene):
         if scene["设计类型"] == "景观" and scene["视角类型"] == "人视":
             slot = 9 if unfinished else 8
             note = "实景照片 · 景观人视 · " + ("待建补植" if unfinished else "已建场地")

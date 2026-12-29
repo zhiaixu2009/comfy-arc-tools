@@ -5,6 +5,7 @@ from typing import NamedTuple
 
 from comfy_execution.graph import ExecutionBlocker
 from . import routing as routes
+from . import controls, similarity
 from .render import restore_detail, roof_prompt, finish_prompt, guide_instruction
 from .instructions import prepare, finalize, figure_hint
 from .presets import PRESETS
@@ -50,8 +51,25 @@ class ArcNode:
     FUNCTION = "run"
 
 
+class ArcInputControl(ArcNode):
+    DESCRIPTION = "统一设置参考图采样长边、颜色匹配和底图分类。四项独立，自动选项保留下游设置。"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "enhancement": (list(controls.ENHANCEMENT), {"tooltip": "参考图增强强度。高、中、低分别固定为 1024、512、256。"}),
+            "correction": (list(controls.CORRECTION), {"tooltip": "参考图颜色校正。高、中、低分别为 0.7、0.5、0.3。"}),
+            "design_type": (list(controls.DESIGNS), {"tooltip": "底图设计类型。规划设计进入鸟瞰。"}),
+            "drawing_type": (list(controls.DRAWINGS), {"tooltip": "底图线稿类型。精细线稿指精细模型。手绘原稿请选择手绘线稿。"}),
+        }}
+
+    RETURN_TYPES = ("INT", "FLOAT", "STRING")
+    RETURN_NAMES = ("参考图增强强度", "参考图颜色校正", "底图控制")
+    run = staticmethod(controls.values)
+
+
 class ArcDesignInput(ArcNode):
-    DESCRIPTION = "读取场景分类结果，结合底图选择复核问题。手动指定设计类型时跳过自动分类。"
+    DESCRIPTION = "外部底图控制优先，其次使用本地手动设置。只为尚未确定的类别或手绘细分请求初判。"
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -66,20 +84,25 @@ class ArcDesignInput(ArcNode):
             "view": port(tip="用于区分景观、鸟瞰与建筑人视的提问。"),
             "volume": port(tip="用于判断体块模型空间和视角的提问。"),
             "site": port(tip="用于区分待建与已建场地的提问。"),
-        }}
+        }, "optional": {"manual_control": port(tip="输入控制的底图控制 JSON。两个维度均可单独指定。")}}
 
     RETURN_TYPES = ("ARC_REVIEW", "STRING", "STRING")
     RETURN_NAMES = ("复核任务", "复核问题", "分类原文")
 
-    def check_lazy_status(self, target, classification=None, **kw):
-        return ["classification"] if target == routes.TARGETS[0] and classification is None else []
+    def check_lazy_status(self, target, classification=None, manual_control=None, preparation=None, **kw):
+        design, drawing = controls.parse(manual_control)
+        needed = routes.needs_classification(target, design, drawing, preparation)
+        return ["classification"] if needed and classification is None else []
 
-    def run(self, target, preparation, image, color, ink, space, view, volume, site, classification=None):
-        data = routes.classify(classification, target, preparation)
+    def run(self, target, preparation, image, color, ink, space, view, volume, site, classification=None,
+            manual_control=None):
+        design, drawing = controls.parse(manual_control)
+        data = routes.classify_controlled(classification, target, preparation, design, drawing)
         mode = routes.review_mode(data, routes.image_hint(image, data))
         questions = {"彩色室内": color, "黑白描边": ink, "室内与庭院": space,
                      "建筑视角": view, "独立模型视角": view, "体块空间": volume, "场地完成度": site}
-        raw = classification if target == routes.TARGETS[0] else json.dumps(data, ensure_ascii=False)
+        automatic = target == routes.TARGETS[0] and design == drawing == -1
+        raw = classification if automatic else json.dumps(data, ensure_ascii=False)
         return ReviewInput(data, mode), questions.get(mode, ""), raw
 
 
@@ -367,7 +390,7 @@ class ArcAdaptiveBrief(ArcDesignBrief):
 
 
 class ArcReferenceViews(ArcNode):
-    DESCRIPTION = "分别从原始参考图准备视觉分析图和采样图。可按参考策略自动选择，或手动指定尺寸与处理方式。"
+    DESCRIPTION = "分别准备视觉分析和采样参考。结构相似度只调整采样参考长边，手动值优先。"
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -379,17 +402,43 @@ class ArcReferenceViews(ArcNode):
             "vision": (["自动", "原图", "等比补黑边"],),
             "sampling": (["自动", "原图", "中上部取样"],),
             "detail_edge": edge(448), "massing_edge": edge(768), "default_edge": edge(1024),
-        }, "optional": {"style": port("ARC_STYLE", tip="未连接时，自动模式保留原图和通用长边。")}}
+        }, "optional": {
+            "style": port("ARC_STYLE", tip="未连接时，自动模式保留原图和通用长边。"),
+            "manual_edge": ("INT", {"default": -1, "min": -1, "max": 8192, "step": 1,
+                                    "tooltip": "-1 按预设或相似度自动处理。其余数值统一指定长边，下限 128。"}),
+            "similarity_control": ("BOOLEAN", {"default": False,
+                                    "tooltip": "按底图与原始参考图的结构相似度调整采样长边。关闭时沿用场景预设。"}),
+            "medium_threshold": ("FLOAT", {"default": 0.55, "min": 0.0, "max": 1.0, "step": 0.01,
+                                           "tooltip": "达到中档阈值时，预设长边减半并对齐到 16。"}),
+            "high_threshold": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 1.0, "step": 0.01,
+                                         "tooltip": "达到高档阈值时，预设长边缩至四分之一并对齐到 16。"}),
+            "selection": port(tip="可接入选词说明，与相似度和实际长边一起预览。"),
+        }}
 
-    RETURN_TYPES = ("IMAGE", "IMAGE", "INT")
-    RETURN_NAMES = ("反推参考", "采样参考", "采样参考长边")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "INT", "FLOAT", "STRING", "STRING")
+    RETURN_NAMES = ("反推参考", "采样参考", "采样参考长边", "相似度", "相似档位", "执行说明")
 
-    def run(self, base, reference, vision, sampling, detail_edge, massing_edge, default_edge, style=None):
+    def run(self, base, reference, vision, sampling, detail_edge, massing_edge, default_edge, style=None,
+            manual_edge=-1, similarity_control=False, medium_threshold=0.55, high_threshold=0.80, selection=""):
         slot = style.slot if style else None
-        edge = {0: detail_edge, 1: massing_edge}.get(slot, default_edge)
+        preset = {0: detail_edge, 1: massing_edge}.get(slot, default_edge)
         pad = bool(style and style.pad) if vision == "自动" else vision == "等比补黑边"
         crop = bool(style and style.crop) if sampling == "自动" else sampling == "中上部取样"
-        return (*prepare_reference(base, reference, pad, crop, edge), edge)
+        score = -1.0
+        if manual_edge > -1:
+            edge, level = max(128, manual_edge), "手动"
+            note = f"手动长边 {edge} px"
+        elif similarity_control:
+            score = similarity.score(base, reference)
+            edge, level = controls.scaled_edge(preset, score, medium_threshold, high_threshold)
+            note = f"相似度 {score:.3f}（{level}） · {preset} → {edge} px"
+        else:
+            edge, level = preset, "关闭"
+            note = f"相似度关闭 · 预设 {edge} px"
+        if sampling != "自动":
+            note += f" · 手动取样范围 {sampling}"
+        note = "\n".join(x for x in (selection, note) if x)
+        return (*prepare_reference(base, reference, pad, crop, edge), edge, score, level, note)
 
 
 class ArcRenderPrompt(ArcNode):
@@ -405,7 +454,11 @@ class ArcRenderPrompt(ArcNode):
             "ceiling": port(lazy=True, tip="室内体块使用的参考顶棚描述。没有可见顶棚时填写 NONE。"),
             "request": port(tip="与场景模板节点共用的用户原始要求。"),
             "figures": port(tip="场景模板节点输出的“人物复核”文本。"),
-        }, "optional": {"style": port("ARC_STYLE", tip="接入自适应选词的参考策略，按原稿和参考证据补充绘图词。")}}
+        }, "optional": {
+            "style": port("ARC_STYLE", tip="接入自适应选词的参考策略，按原稿和参考证据补充绘图词。"),
+            "manual_color_strength": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 1.0, "step": 0.01,
+                                               "tooltip": "-1 使用自动调色。0 关闭颜色校正，1 为完整校正。"}),
+        }}
 
     RETURN_TYPES = ("STRING", "FLOAT")
     RETURN_NAMES = ("实际绘图词", "调色强度")
@@ -413,7 +466,8 @@ class ArcRenderPrompt(ArcNode):
     def check_lazy_status(self, plan, ceiling=None, **kwargs):
         return ["ceiling"] if plan.reference_check == 2 and ceiling is None else []
 
-    def run(self, plan, generated, original, reference, request, figures, ceiling=None, style=None):
+    def run(self, plan, generated, original, reference, request, figures, ceiling=None, style=None,
+            manual_color_strength=-1.0):
         text, mix = finish_prompt(generated, plan.slot, plan.data, original, reference,
                                   ceiling or "", request, figures)
         text = finalize(text, plan.slot, plan.data, request, figures)
@@ -423,7 +477,7 @@ class ArcRenderPrompt(ArcNode):
             if style.slot != plan.slot:
                 raise ValueError("请将参考策略与成图方案接到同一个场景分支。")
             text = style.complete(text)
-        return text, float(mix)
+        return text, controls.color_strength(mix, manual_color_strength)
 
 
 class ArcRenderQuality(ArcNode):
@@ -441,6 +495,7 @@ class ArcRenderQuality(ArcNode):
 
 
 NODES = {
+    ArcInputControl: "输入控制",
     ArcDesignInput: "场景分类", ArcSceneReview: "场景复核",
     ArcSketchInput: "手绘清稿任务", ArcSketchRestore: "线稿细节保护",
     ArcDesignImage: "渲染底图选择", ArcFacadeRoute: "场景与立面分流",
