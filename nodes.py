@@ -401,7 +401,7 @@ class ArcReferenceViews(ArcNode):
             "reference": port("IMAGE", tip="原始参考图。调色时直接使用该原图。"),
             "vision": (["自动", "原图", "等比补黑边"],),
             "sampling": (["自动", "原图", "中上部取样"],),
-            "detail_edge": edge(448), "massing_edge": edge(768), "default_edge": edge(1024),
+            "detail_edge": edge(1024), "massing_edge": edge(1024), "default_edge": edge(1024),
         }, "optional": {
             "style": port("ARC_STYLE", tip="未连接时，自动模式保留原图和通用长边。"),
             "manual_edge": ("INT", {"default": -1, "min": -1, "max": 8192, "step": 1,
