@@ -408,6 +408,24 @@ def _aerial_prompt(raw, original, reference, auto_detail):
         text += " Keep the near and middle distance crisp. Let only the outermost background volumes soften into translucent layers of light."
     text = _aerial_ground(text, raw, grid)
     text = _aerial_light(text, raw, reference)
+    if (auto_detail and not has_band
+            and _has(r"\b(?:rivers?|canals?|lakes?|waterways?)\b", raw)):
+        # A mapped body of water needs both a text cue and a flat blue fill.
+        red, green, blue = grid.transpose(2, 0, 1)
+        fill = (blue - red > .13) & (blue - green > .04)
+        flat = np.max(abs(grid[:-1, :-1] - grid[1:, 1:]), axis=2) < .015
+        mapped = flat.size and np.mean(fill[:-1, :-1] & flat) > .005
+        if mapped and _has(r"\briver\b", raw) and np.mean(grid.min(2) > .89) > .25 and np.mean(fill) < .1:
+            view += ("Plant a broad continuous forest with dense leafy canopy across the blank white parcels in the foreground, "
+                     "from the near frame edge right up to the blue river. Trees fill each space between the roads. "
+                     "Place the roads on dry land with tree-lined edges and retain the original bridge. "
+                     "Keep each narrow river within its original blue strip, framed by densely wooded banks. ")
+        elif mapped:
+            view += ("Photograph solid landscaped land on BOTH banks. Cover all unbuilt white and pale green "
+                     "plots between the roads with dense textured groves and sunlit grass, extending all the way "
+                     "to the near corners. Each road sits on solid land with trees touching both shoulders. "
+                     "Keep water strictly within the original blue shapes. Follow the exact shoreline with "
+                     "a distinct fringe of trees, reflecting the ambient light in ripples inside that edge. ")
     if (auto_detail and not has_band and _has(r"\b(?:plots|parcels|outlying land|empty outer blocks|blank peripheral areas)\b", raw)
             and _blank_edge(grid)):
         text = _replace(text, r"\b(?:pale|white|blank|empty|featureless|unmodeled) ((?:outer |surrounding |peripheral )?(?:plots|parcels))\b",
@@ -484,7 +502,13 @@ def _correct_interior(text, raw):
     return text
 
 
-def _correct_podium(text):
+def _correct_podium(text, blank_model=False):
+    if (blank_model and _has(r"\bblank (?:vertical )?faces?\b", text)
+            and _has(r"\bbalcon(?:y|ies)\b", text)
+            and _has(r"\b(?:lower|base|podium) (?:\w+ ){0,2}(?:cantilevered|projecting) (?:boxes|floors|volumes)\b", text)):
+        return ("Replace the solid fronts of the lower cantilevered boxes directly under the tower with continuous dark ribbon windows. "
+                "Open a full row of glass bays along the entire length of each projecting floor between the tower and the entrance. "
+                "Keep only narrow opaque slab edges above and below each row. Keep existing openings and the outline unchanged. " + text)
     solid = r"\b(?:solid|blank|opaque|plain) (?:\w+ ){0,3}(?:podiums?|plinths?|bases?)\b"
     if not (_has(r"\b(?:glazed|glazing|glass)\b", text) and _has(solid, text)
             and _has(r"\b(?:storefronts?|shopfronts?|shopping|retail)\b", text)):
@@ -494,6 +518,27 @@ def _correct_podium(text):
     return ("Glaze every unarticulated podium floor from street level up to the tower junction. Wrap all corners with "
             "clear shop windows, visible interiors and slim slab-edge bands aligned with the upper facade rhythm. "
             "Keep all existing openings, structural walls, columns, recesses and voids exactly as drawn. " + text)
+
+
+def _detail_site(text, original):
+    """Resolve conflicts between a woodland reference and a designed foreground."""
+    # Only suppress explicit instructions to bring wildlife in from the reference.
+    text = _replace(text, r"(?:最近处，|前景中，)?(?:保留|引入|添加|还原)图2[^。；]{0,16}动物活动[^。；]*[。；]", "")
+    if not (_has(r"密林|林间|林地|森林", text)
+            and _has(r"车行道|机动车道|人行横道|斑马线|车行路面", text)):
+        return text
+    grid = _sample(original, 100, 160)
+    near = grid[-max(1, grid.shape[0] // 10):]
+    red, green, blue = near.transpose(2, 0, 1)
+    if np.mean((green > red) & (green - blue > .045)) > .90 and _has("草坡|天然坡地", text):
+        return _replace(text, r"(?:延续|保留|维持)图1[^。；，]{0,10}城市车行路面[^。；]*", "保留图1连续的自然草坡和入口台阶")
+    if np.mean((np.ptp(near, axis=2) < .04) & (red > .3) & (red < .95)) < .55:
+        return text
+    text = _replace(text, r"(?<!不)(?<!勿)(?<!禁)(?:覆盖|替代|取代)(?:原有|原本的|原)?(?:城市)?(?:车行道|道路|车道)[^。；]*",
+                    "只在道路之外的种植带自然延伸")
+    return ("Preserve the urban street foreground of image 1. Keep the complete original width of the continuous asphalt carriageway, "
+            "road markings, raised curbs, pedestrian crossings, sidewalks and clear paved approach in their exact original positions. "
+            "Confine mature trees to the original verges and planting beds beyond the pavement. Keep the street visible right to the edges. " + text)
 
 
 def _correct_glass(text, raw):
@@ -522,9 +567,9 @@ def _correct_glass(text, raw):
     return result
 
 
-def _correct_details(text, raw, index):
+def _correct_details(text, raw, index, blank_model=False):
     if index == _MASSING:
-        return _correct_podium(text)
+        return _correct_podium(text, blank_model)
     if index == _DETAIL:
         return _correct_glass(text, raw)
     if index == _INTERIOR:
@@ -565,7 +610,9 @@ def finish_prompt(raw, index, scene, original, reference, ceiling="", request=""
         unfinished = scene.get("细分类型") == "体块模型" or scene.get("手动选择") == "室内 · 体块模型"
         result = _interior_prompt(result, unfinished, ceiling)
     if automatic:
-        result = _correct_details(result, raw, index)
+        if index == _DETAIL and scene.get("细分类型") == "精细模型" and scene.get("线稿类型") == "SU模型线稿":
+            result = _detail_site(result, original)
+        result = _correct_details(result, raw, index, scene.get("细分类型") == "体块模型")
         if index == _MASSING and scene.get('线稿类型') == '手绘线稿':
             result = resolve_ink(result)
         if figures and str(figures).strip().upper() not in ("", "NONE", "无"):

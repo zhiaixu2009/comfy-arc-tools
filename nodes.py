@@ -163,8 +163,14 @@ class ArcSceneReview(ArcNode):
         repeated = False
         if plan.facade and plan.clean:
             repeated = routes.repeated_frames(original)
-            query = frame_query if repeated else sketch_query
-            note += " · 复核成排窗框" if repeated else " · 复核实体与开口"
+            if repeated:
+                query = frame_query
+                note += " · 复核成排窗框"
+            elif plan.detail and model_query.strip() and routes.has_color_fills(original):
+                note += " · 彩色平涂线稿复核模型立面"
+            else:
+                query = sketch_query
+                note += " · 复核实体与开口"
         return Scene(task.original, actual, undone, plan, repeated), note, plan.status, plan.level, query
 
 
@@ -401,7 +407,7 @@ class ArcReferenceViews(ArcNode):
             "reference": port("IMAGE", tip="原始参考图。调色时直接使用该原图。"),
             "vision": (["自动", "原图", "等比补黑边"],),
             "sampling": (["自动", "原图", "中上部取样"],),
-            "detail_edge": edge(1024), "massing_edge": edge(1024), "default_edge": edge(1024),
+            "detail_edge": edge(448), "massing_edge": edge(768), "default_edge": edge(1024),
         }, "optional": {
             "style": port("ARC_STYLE", tip="未连接时，自动模式保留原图和通用长边。"),
             "manual_edge": ("INT", {"default": -1, "min": -1, "max": 8192, "step": 1,

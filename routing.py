@@ -233,6 +233,21 @@ def image_hint(image, scene):
     return ""
 
 
+def has_color_fills(image):
+    """Detect broad areas of flat color on a fine drawing, ignoring paper tint and isolated strokes."""
+    import numpy as np
+
+    h, w = image.shape[1:3]
+    rgb = image[0, ::max(1, h // 160), ::max(1, w // 160), :3]
+    if min(rgb.shape[:2]) < 2:
+        return False
+    if hasattr(rgb, "detach"):
+        rgb = rgb.detach().float().cpu().numpy()
+    color = np.ptp(rgb[:-1, :-1], axis=2) > .12
+    flat = np.max(abs(rgb[:-1, :-1] - rgb[1:, 1:]), axis=2) < .02
+    return bool(np.mean(color & flat) > .10)
+
+
 def repeated_frames(image):
     """Select a window-sensitive question, never a class, on dense line drawings.
 
