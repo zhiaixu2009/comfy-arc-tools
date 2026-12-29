@@ -6,7 +6,7 @@ from typing import NamedTuple
 from comfy_execution.graph import ExecutionBlocker
 from . import routing as routes
 from . import controls, similarity
-from .render import restore_detail, roof_prompt, finish_prompt, guide_instruction
+from .render import restore_detail, roof_prompt, finish_prompt, guide_instruction, refine_scene
 from .instructions import prepare, finalize, figure_hint
 from .presets import PRESETS
 from .reference import prepare_reference
@@ -464,6 +464,8 @@ class ArcRenderPrompt(ArcNode):
             "style": port("ARC_STYLE", tip="接入自适应选词的参考策略，按原稿和参考证据补充绘图词。"),
             "manual_color_strength": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 1.0, "step": 0.01,
                                                "tooltip": "-1 使用自动调色。0 关闭颜色校正，1 为完整校正。"}),
+            "scene_refinement": ("BOOLEAN", {"default": False, "label_on": "开启", "label_off": "关闭",
+                                             "tooltip": "根据场景与已有描述局部修正绘图词。填写人工要求时跳过。"}),
         }}
 
     RETURN_TYPES = ("STRING", "FLOAT")
@@ -473,9 +475,9 @@ class ArcRenderPrompt(ArcNode):
         return ["ceiling"] if plan.reference_check == 2 and ceiling is None else []
 
     def run(self, plan, generated, original, reference, request, figures, ceiling=None, style=None,
-            manual_color_strength=-1.0):
+            manual_color_strength=-1.0, scene_refinement=False):
         text, mix = finish_prompt(generated, plan.slot, plan.data, original, reference,
-                                  ceiling or "", request, figures)
+                                  ceiling or "", request, figures, refine=scene_refinement)
         text = finalize(text, plan.slot, plan.data, request, figures)
         if plan.slot in (3, 6):
             text = guide_instruction(original, plan.data, request, text) + text
@@ -483,6 +485,8 @@ class ArcRenderPrompt(ArcNode):
             if style.slot != plan.slot:
                 raise ValueError("请将参考策略与成图方案接到同一个场景分支。")
             text = style.complete(text)
+        if scene_refinement and not (request or "").strip():
+            text = refine_scene(text, plan.slot, plan.data, original, ceiling, style)
         return text, controls.color_strength(mix, manual_color_strength)
 
 

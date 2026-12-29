@@ -386,7 +386,7 @@ def _aerial_light(text, raw, reference):
                    "Keep precise detail in the shaded glazing, planting, roads and foreground.")
 
 
-def _aerial_prompt(raw, original, reference, auto_detail):
+def _aerial_prompt(raw, original, reference, auto_detail, refine=False):
     grid = _sample(original, 100, 160)
     has_band = _is_air_band(grid)
     view, text = _aerial_view(raw, grid, has_band)
@@ -421,6 +421,19 @@ def _aerial_prompt(raw, original, reference, auto_detail):
                      "Place the roads on dry land with tree-lined edges and retain the original bridge. "
                      "Keep each narrow river within its original blue strip, framed by densely wooded banks. ")
         elif mapped:
+            if (refine and np.mean(fill) > .10 and _has(r"\blakes?\b", raw)
+                    and _has(r"\b(?:daylight|sunlight|afternoon|morning|sunlit)\b", raw)
+                    and not _has(r"\b(?:night\w*|dusk|evening|twilight|blue[- ]hour|moonlight|sunset)\b", raw)):
+                # Correct an explicit dark fill locally, without lifting the whole exposure.
+                water = r"\b(?:deep|dark) blue(?:[- ]green)? water\b(?: with (?:subtle tonal variation and |restrained )?reflections)?"
+                if _has(water, text) and not _has(r"\b(?:avoid|without|no|not|never)\b[^.;]{0,40}" + water, raw):
+                    islands = _has(r"\bislands?\b", raw) and not _has(r"\b(?:no|without|remove|avoid)\b[^.;]{0,32}\bislands?\b", raw)
+                    text = _replace(text, water, "a luminous silver-blue surface reflecting soft daylight in fine directional ripples, "
+                                    "lighter across open water and darker along the " + ("island edges" if islands else "shoreline"))
+                    if (_has(r"\b(?:parks?|grass|lawns?|meadows?)\b", raw)
+                            and _has(r"\b(?:late[- ]afternoon|low[- ]angle|long shadows)\b", raw)):
+                        view += ("A textured mosaic of meadow grasses and clusters of trees with long shadows "
+                                 "defines the open bank right up to the foreground. ")
             view += ("Photograph solid landscaped land on BOTH banks. Cover all unbuilt white and pale green "
                      "plots between the roads with dense textured groves and sunlit grass, extending all the way "
                      "to the near corners. Each road sits on solid land with trees touching both shoulders. "
@@ -583,6 +596,88 @@ def _correct_details(text, raw, index, blank_model=False):
     return text
 
 
+def _facade_rhythm(text, variant):
+    """Keep explicit module and palette evidence tied to its own facade type."""
+    if variant == "gradient":
+        if not (_has(r"\btower\b", text) and _has(r"\bsquare glass[- ](?:blocks?|panes?|cells?)\b", text)
+                and _has(r"\b(?:blank|unarticulated)\b", text)
+                and not _has(r"\b(?:avoid|without|no|not|never)\b[^.;]{0,50}\b(?:gradient|cantilevers?|projecting|colored)\b", text)):
+            return text
+        # Read the palette assigned to the projections, never the tower crown.
+        tint = re.search(r"\bto ([a-z-]+(?: [a-z-]+){0,3}) (?:in|on|at) the (?:lower|lowest) "
+                         r"(?:projecting|cantilevered) (?:volumes|boxes|floors)\b", text, re.I)
+        if tint and _has(r"\b(?:pink|red|orange|peach|amber|coral|burgundy|yellow|green|teal|cyan|blue|violet|purple)\b", tint[1]):
+            shade = ", above the warm soffit lights" if _has(r"\bwarm (?:interior|pin|lighting|light)", text) else ""
+            return ("Wrap the highest horizontal cantilever directly beneath the tower in a vivid checker of translucent "
+                    + tint[1] + " glass panes. Fill its long front and side faces with colored panes between thin mullions"
+                    + shade + ". Match all the lower boxes at the same grid pitch. " + text)
+    elif (variant == "massing" and _has(r"\bblank (?:vertical )?faces?\b", text)
+          and _has(r"\b(?:staggered|alternating) square (?:window )?bays?\b", text)
+          and not _has(r"\b(?:continuous balconies|irregular|random|double[- ]height|every third|half[- ]bay)\b", text)
+          and not _has(r"\b(?:avoid|without|no|not|never)\b[^.;]{0,48}\b(?:staggered|alternating|balcon\w*)\b", text)):
+        # Replace only the contradictory stacked module. Keep the original framing instruction first.
+        slabs = r"\bstacked ((?:[\w-]+ )?)balcony slabs\b"
+        railing = r", clear glass (?:balustrades|railings)"
+        # Collapse a second description of that same alternating relief only if it ends the sentence.
+        relief = (r"(?:, and alternating (?:folded )?relief panels(?: at regular intervals)?, "
+                  r"following (?:[\w-]+ ){0,4}square bay rhythm"
+                  r"(?: and (?:stepped )?offsets(?: of the \w+ (?:architecture|facade))?)?)?(?=\.)")
+        if _has(slabs + railing + relief, text):
+            return _replace(text, slabs + railing + relief,
+                            r"a precise checkerboard of individual square \1balconies with clear glass railings. "
+                            "Each balcony projects exactly one bay wide, followed by one equally wide recessed window. "
+                            "Shift the balconies by one bay on the next floor, then repeat these same two rows up the whole tower. "
+                            "Even gaps separate each compact balcony from its neighbors")
+        return _replace(text, slabs, r"a precise checkerboard of individual square \1balconies, one bay wide with a full window bay "
+                        "between neighbors, alternating by one bay on successive floors in an exact two-row repeat")
+    return text
+
+
+def _snow_slope(text, original):
+    conflict = (r"(?:坡地|山坡|地面)(?:由|从)(?:积雪|雪地)(?:改为|换成|变为)(?:不平整的|绿色的?)?草坡"
+                r"(?:、(?:低矮)?灌木)?(?:和裸露(?:的)?土壤)?")
+    if (not _has(conflict, text) or not _has(r"松树|松干|针叶林|松林", text) or not _has(r"山地|山坡|坡地", text)
+            or _has(r"(?:不|勿|禁止|避免|严禁|拒绝)[^，。；]{0,16}" + conflict, text)):
+        return text
+    grid = _sample(original, 100, 160)
+    foreground = grid[3 * len(grid) // 4:]
+    bright = (np.ptp(foreground, axis=2) < .05) & (foreground.min(2) > .80)
+    if bright.mean() < .6:
+        return text
+    text = _replace(text, conflict, "保留图1整片坡地和前景的连续洁白积雪，松树在细腻的起伏雪面上投下清晰的冷蓝色阴影")
+    text = _replace(text, r"低矮草地植被(?:和散落的岩石)?构成地表", "林下覆雪的起伏地形构成地表")
+    return text.replace("草径与林间地面", "覆雪的林间小径")
+
+
+def refine_scene(text, index, scene, original, ceiling, style):
+    """Optional local edits to an automatic brief. Leave other materials and templates alone."""
+    kind, level = scene.get("线稿类型"), scene.get("细分类型")
+    if index == _MASSING and kind == "SU模型线稿" and style:
+        return _facade_rhythm(text, style.template)
+    if index == _DETAIL and kind == "SU模型线稿" and level == "精细模型":
+        return _snow_slope(text, original)
+    if (index == _DETAIL and kind == "手绘线稿" and level == "精细线稿"
+            and _has(r"椭圆(?:形)?(?:开口|洞口)", text) and _has(r"网格|窗格|窗框", text)
+            and "玻璃" in text and _has(r"曲面|流线|壳体|曲线", text)
+            and not _has(r"(?:敞开|露天|贯通洞|通风口|无玻璃|无窗|(?:不|勿|禁止|严禁|避免)[^。；，]{0,12}玻璃)", text)):
+        text = re.sub(r"椭圆(?:形)?(?:开口|洞口)", r"\g<0>（保留每处弧形洞口的外沿和进深，凹处现有窗格全部做成深色通透的弧面玻璃，"
+                      "细密窗框后透出暖光和室内层次）", text, count=1)
+        if _has(r"阴天|雨后|阴雨", text) and not _has(r"干燥|哑光|无反光|积雪|砂石|土路", text):
+            text = _replace(text, r"路面有细缝和自然接触阴影", "画面下沿铺装连续，按图2实有的铺装光泽表现细缝分断的柔和倒影，"
+                            "保留粗糙表面和自然接触阴影，干燥处仍为哑光")
+        return text
+    if (index == _INTERIOR and ceiling and ceiling in text
+            and _has(r"\bshallow arch", ceiling) and _has(r"\b(?:translucent|diffusing)\b", ceiling)
+            and _has(r"\b(?:white|milky)\b", ceiling) and _has(r"\bsilver\b", ceiling)
+            and not _has(r"\b(?:dome\w*|circular|oculus|hub|rotunda|skylights?|central ring|pendants?|chandeliers?)\b", ceiling)):
+        # Keep the original panel material, lighting and any additional constraints.
+        revised = _replace(ceiling, r"\b(?:radial )?(?:ribs|beams) that converge (?:towards?|at) the (?:upper )?cent(?:er|re)"
+                           r"(?: and continue outward as curved bands)?",
+                           "parallel beams crossed by evenly spaced shallow arched ribs, repeating in perspective to the far wall")
+        return text.replace(ceiling, revised, 1)
+    return text
+
+
 def _keep_subjects(text):
     """Resolve explicit empty-scene conflicts. Leave 'no additional people' alone."""
     text = _replace(text, r"\bno (?:people|persons|visitors|pedestrians|human figures)\b", "no additional people")
@@ -591,7 +686,7 @@ def _keep_subjects(text):
     return _replace(text, r"(?:清除|移除|去掉|删除|擦除)(?:所有|全部|图中|原有)*(?:人形占位|人物|人偶|人模|行人)", "原位重绘既有人物")
 
 
-def finish_prompt(raw, index, scene, original, reference, ceiling="", request="", figures=""):
+def finish_prompt(raw, index, scene, original, reference, ceiling="", request="", figures="", refine=False):
     """Return (final rendering instruction, color-match strength).
 
     Recipe indices 0..9 correspond to the reviewed system prompt selection.
@@ -601,7 +696,7 @@ def finish_prompt(raw, index, scene, original, reference, ceiling="", request=""
     index = int(index)
     scene = scene or {}
     automatic = not str(request or "").strip()
-    result = _aerial_prompt(raw, original, reference, automatic) if index == _AERIAL else raw
+    result = _aerial_prompt(raw, original, reference, automatic, refine) if index == _AERIAL else raw
     strength = 0.5
     if scene.get("线稿类型") == "照片底图":
         strength = _photo_mix(reference)
