@@ -75,10 +75,13 @@ class ArcInputControl(ArcNode):
                 "tooltip": "用户提示词。开启优化时优先满足此要求，关闭优化时完整传递原文，包括换行和空白。"}),
             "resolution": (list(controls.RESOLUTION), {"default": "高",
                 "tooltip": "分辨率。成图长边为高 2560、中 2048、低 1536 像素。与采样步数和风格参考图尺寸独立。"}),
+            "people_mode": ("BOOLEAN", {"default": True, "label_on": "保留底图人物", "label_off": "按原分支处理",
+                "tooltip": "开启时按场景识别并保留底图人物。关闭时沿用原分支的人物处理方式。提示词直通时跳过识别。"}),
         }}
 
-    RETURN_TYPES = ("INT", "FLOAT", "STRING", "INT", "FLOAT", "STRING", "BOOLEAN", "INT")
-    RETURN_NAMES = ("参考图增强强度", "参考图颜色校正", "底图控制", "末次采样步数", "构图保护设定", "用户提示词", "提示词优化开关", "成图长边")
+    RETURN_TYPES = ("INT", "FLOAT", "STRING", "INT", "FLOAT", "STRING", "BOOLEAN", "INT", "COMBO")
+    RETURN_NAMES = ("参考图增强强度", "参考图颜色校正", "底图控制", "末次采样步数", "构图保护设定",
+                    "用户提示词", "提示词优化开关", "成图长边", "人物处理方式")
     run = staticmethod(controls.values)
 
 
@@ -316,7 +319,7 @@ class ArcDesignBrief(ArcNode):
 
     @staticmethod
     def check_people(plan, people_mode):
-        return (people_mode == "识别底图人物" and plan.slot in (0, 1, 2, 3, 5, 6)
+        return (people_mode == controls.PEOPLE_MODES[0] and plan.slot in (0, 1, 2, 3, 5, 6)
                 and plan.data.get("线稿类型") != "其他")
 
     @classmethod
@@ -329,8 +332,8 @@ class ArcDesignBrief(ArcNode):
             "figures": port(lazy=True, tip="人物检测置信度的 JSON 数组，顺序与 boxes 一致。"),
             "boxes": port(lazy=True, tip="人物检测框的 JSON 数组，每项为原图像素坐标 [左, 上, 右, 下]。"),
             "original": port("IMAGE", tip="人物检测所使用的原始底图。"),
-            "people_mode": (["识别底图人物", "沿用原分支"],
-                            {"tooltip": "使用上游检测结果补充近中景人物指令，或仅沿用模板中的人物描述。"}),
+            "people_mode": ("COMBO", {"options": list(controls.PEOPLE_MODES), "default": controls.PEOPLE_MODES[0],
+                            "tooltip": "接输入控制的人物处理方式。未连接时可在此选择是否使用底图检测结果。"}),
         }}
 
     RETURN_TYPES = ("STRING", "STRING", "STRING")
