@@ -726,6 +726,10 @@ def _keep_subjects(text):
     return _replace(text, r"(?:清除|移除|去掉|删除|擦除)(?:所有|全部|图中|原有)*(?:人形占位|人物|人偶|人模|行人)", "原位重绘既有人物")
 
 
+def automatic_mix(scene, reference):
+    return _photo_mix(reference) if scene.get("线稿类型") == "照片底图" else 0.5
+
+
 def finish_prompt(raw, index, scene, original, reference, ceiling="", request="", figures="", refine=False):
     """Return (final rendering instruction, color-match strength).
 
@@ -737,9 +741,8 @@ def finish_prompt(raw, index, scene, original, reference, ceiling="", request=""
     scene = scene or {}
     automatic = not str(request or "").strip()
     result = _aerial_prompt(raw, original, reference, automatic, refine) if index == _AERIAL else raw
-    strength = 0.5
+    strength = automatic_mix(scene, reference)
     if scene.get("线稿类型") == "照片底图":
-        strength = _photo_mix(reference)
         result = _photo_prompt(result, index)
     if index == _INTERIOR:
         unfinished = scene.get("细分类型") == "体块模型" or scene.get("手动选择") == "室内 · 体块模型"

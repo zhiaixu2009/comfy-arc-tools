@@ -7,11 +7,11 @@ from comfy_execution.graph import ExecutionBlocker
 from . import routing as routes
 from . import controls, similarity
 from .render import (restore_detail, roof_prompt, finish_prompt, guide_instruction, refine_scene,
-                     flat_midtones, isolated_facade)
+                     flat_midtones, isolated_facade, automatic_mix)
 from .instructions import prepare, finalize, figure_hint
 from .presets import PRESETS
 from .reference import prepare_reference
-from .style import select, is_gradient
+from .style import Style, select, is_gradient
 
 
 def port(kind="STRING", *, lazy=False, tip=""):
@@ -30,6 +30,7 @@ def choice(value, labels):
 class ReviewInput(NamedTuple):
     original: dict
     mode: str
+    direct: bool = False
 
 
 class Scene(NamedTuple):
@@ -38,6 +39,7 @@ class Scene(NamedTuple):
     unfinished: bool
     plan: routes.Plan
     frames: bool = False
+    direct: bool = False
 
 
 class RenderPlan(NamedTuple):
@@ -45,6 +47,7 @@ class RenderPlan(NamedTuple):
     reference_check: int
     data: dict
     frames: bool = False
+    direct: bool = False
 
 
 class ArcNode:
@@ -53,7 +56,7 @@ class ArcNode:
 
 
 class ArcInputControl(ArcNode):
-    DESCRIPTION = "统一设置参考图采样长边、颜色匹配和底图分类。四项独立，自动选项保留下游设置。"
+    DESCRIPTION = "统一设置参考图、底图分类、采样和用户提示词。关闭提示词优化时，直接使用输入原文。"
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -62,10 +65,18 @@ class ArcInputControl(ArcNode):
             "correction": (list(controls.CORRECTION), {"tooltip": "参考图颜色校正。高、中、低分别为 0.7、0.5、0.3。"}),
             "design_type": (list(controls.DESIGNS), {"tooltip": "底图设计类型。规划设计进入鸟瞰。"}),
             "drawing_type": (list(controls.DRAWINGS), {"tooltip": "底图线稿类型。精细线稿指精细模型。手绘原稿请选择手绘线稿。"}),
+        }, "optional": {
+            "quality": (list(controls.QUALITY), {"default": "中", "tooltip": "质量。高 16 步，中 12 步，低 8 步。"}),
+            "protect_framing": (list(controls.FRAMING), {"default": "自动",
+                "tooltip": "构图保护。自动按底图判断，手动固定末次降噪强度为高 0.94、中 0.96、低 1.00。"}),
+            "optimize_prompt": ("BOOLEAN", {"default": True, "label_on": "开启", "label_off": "关闭",
+                "tooltip": "提示词优化开关。开启时自动生成绘图词。关闭时跳过分类、清稿和反推，直接编码原文。"}),
+            "user_prompt": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": False,
+                "tooltip": "用户提示词。开启优化时优先满足此要求，关闭优化时完整传递原文，包括换行和空白。"}),
         }}
 
-    RETURN_TYPES = ("INT", "FLOAT", "STRING")
-    RETURN_NAMES = ("参考图增强强度", "参考图颜色校正", "底图控制")
+    RETURN_TYPES = ("INT", "FLOAT", "STRING", "INT", "FLOAT", "STRING", "BOOLEAN")
+    RETURN_NAMES = ("参考图增强强度", "参考图颜色校正", "底图控制", "末次采样步数", "构图保护设定", "用户提示词", "提示词优化开关")
     run = staticmethod(controls.values)
 
 
@@ -85,19 +96,29 @@ class ArcDesignInput(ArcNode):
             "view": port(tip="用于区分景观、鸟瞰与建筑人视的提问。"),
             "volume": port(tip="用于判断体块模型空间和视角的提问。"),
             "site": port(tip="用于区分待建与已建场地的提问。"),
-        }, "optional": {"manual_control": port(tip="输入控制的底图控制 JSON。两个维度均可单独指定。")}}
+        }, "optional": {"manual_control": port(tip="输入控制的底图控制 JSON。两个维度均可单独指定。"),
+                        "optimize_prompt": port("BOOLEAN", tip="接输入控制的提示词优化开关，未连接时默认开启。")}}
 
     RETURN_TYPES = ("ARC_REVIEW", "STRING", "STRING")
     RETURN_NAMES = ("复核任务", "复核问题", "分类原文")
 
-    def check_lazy_status(self, target, classification=None, manual_control=None, preparation=None, **kw):
+    def check_lazy_status(self, target, classification=None, manual_control=None, preparation=None,
+                          optimize_prompt=True, **kw):
+        if not optimize_prompt:
+            return []
         design, drawing = controls.parse(manual_control)
         needed = routes.needs_classification(target, design, drawing, preparation)
         return ["classification"] if needed and classification is None else []
 
     def run(self, target, preparation, image, color, ink, space, view, volume, site, classification=None,
-            manual_control=None):
+            manual_control=None, optimize_prompt=True):
         design, drawing = controls.parse(manual_control)
+        if not optimize_prompt:
+            data = routes.classify_controlled(None, target, preparation, design, drawing)
+            note = "原文直通 · 跳过自动分类"
+            if data["线稿类型"] == "其他":
+                note += " · 使用建筑精模参考设置"
+            return ReviewInput(data, "原文直通", direct=True), "", note
         data = routes.classify_controlled(classification, target, preparation, design, drawing)
         mode = routes.review_mode(data, routes.image_hint(image, data))
         questions = {"彩色室内": color, "黑白描边": ink, "室内与庭院": space,
@@ -143,6 +164,8 @@ class ArcSceneReview(ArcNode):
                 and task.original.get("细分类型") != "手绘草图")
 
     def check_lazy_status(self, task, review=None, source=None, garden=None, **kwargs):
+        if task.direct:
+            return []
         if task.mode != "沿用初判" and review is None:
             return ["review"]
         answer = review_answer(task.mode, review)
@@ -153,6 +176,10 @@ class ArcSceneReview(ArcNode):
         return []
 
     def run(self, task, original, model_query, sketch_query, frame_query, review=None, source=None, garden=None):
+        if task.direct:
+            plan = routes.plan(task.original)._replace(clean=False, facade=False, task="", status=task.mode)
+            scene = Scene(task.original, task.original, False, plan, direct=True)
+            return scene, "原文直通 · 跳过复核与清稿", plan.status, plan.level, ""
         answer = review_answer(task.mode, review)
         if self.garden_review(task, answer) and choice(garden, ("园门",)):
             answer = "景观"
@@ -215,16 +242,24 @@ class ArcDesignImage(ArcNode):
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"scene": port("ARC_SCENE"), "original": port("IMAGE"), "cleaned": port("IMAGE", lazy=True)}}
+        return {"required": {"scene": port("ARC_SCENE"), "original": port("IMAGE"), "cleaned": port("IMAGE", lazy=True)},
+                "optional": {"survey": port(lazy=True, tip="与清稿图一起按需预览的清稿指令。")}}
 
-    RETURN_TYPES = ("IMAGE",)
-    RETURN_NAMES = ("渲染底图",)
+    RETURN_TYPES = ("IMAGE", "IMAGE", "STRING")
+    RETURN_NAMES = ("渲染底图", "清稿预览", "清稿指令预览")
 
     def check_lazy_status(self, scene, cleaned=None, **kw):
-        return ["cleaned"] if scene.plan.clean and cleaned is None else []
+        if not scene.plan.clean:
+            return []
+        names = ["cleaned"] if cleaned is None else []
+        if "survey" in kw and kw["survey"] is None:
+            names.append("survey")
+        return names
 
-    def run(self, scene, original, cleaned=None):
-        return (cleaned if scene.plan.clean else original,)
+    def run(self, scene, original, cleaned=None, survey=None):
+        if not scene.plan.clean:
+            return original, ExecutionBlocker(None), ExecutionBlocker(None)
+        return cleaned, cleaned, survey or ""
 
 
 class ArcFacadeRoute(ArcNode):
@@ -247,6 +282,8 @@ class ArcFacadeRoute(ArcNode):
         return {"MASS": "建筑体块", "DETAIL": "建筑精模"}.get(key, key)
 
     def check_lazy_status(self, scene, facade=None, towers=None):
+        if scene.direct:
+            return []
         if scene.plan.facade and facade is None:
             return ["facade"]
         if towers is None and routes.needs_tower(scene.data, self.facade_type(facade)):
@@ -254,6 +291,9 @@ class ArcFacadeRoute(ArcNode):
         return []
 
     def run(self, scene, facade=None, towers=None):
+        if scene.direct:
+            slot, _, _ = routes.resolve(scene.original, scene.data, "建筑精模")
+            return RenderPlan(slot, 0, scene.data, direct=True), "原文直通 · 参考设置 · " + TEMPLATES[SLOTS[slot]]
         label = self.facade_type(facade)
         group = choice(towers, ("楼群", "单体", "双塔", "其他"))
         slot, ref, title = routes.resolve(scene.original, scene.data, label, group, scene.unfinished)
@@ -345,6 +385,8 @@ class ArcAdaptiveBrief(ArcDesignBrief):
     RETURN_NAMES = ArcDesignBrief.RETURN_NAMES + ("参考策略", "选词说明")
 
     def check_lazy_status(self, plan, request, people_mode, **kw):
+        if plan.direct:
+            return []
         # Unconnected optional ports are absent. Connected lazy ports start as None.
         names = [self.GROUPS[plan.slot]]
         level = plan.data.get("细分类型") or "精细模型"
@@ -375,6 +417,8 @@ class ArcAdaptiveBrief(ArcDesignBrief):
         return [k for k in names if k in kw and kw[k] is None]
 
     def run(self, plan, request, people_mode, **kw):
+        if plan.direct:
+            return "", request, "", Style(plan.slot, SLOTS[plan.slot]), "原文直通 · 跳过反推"
         hint = self.people_hint(plan, request, people_mode, kw)
         group = self.GROUPS[plan.slot]
         template, style = select(
@@ -465,14 +509,25 @@ class ArcReferenceViews(ArcNode):
         return (*prepare_reference(base, reference, pad, crop, edge), edge, score, level, note)
 
 
+def resolve_framing(steps, framing, plan, original, request):
+    if framing >= 0:
+        return framing
+    if (plan is not None and plan.slot == 0 and plan.data.get("线稿类型") == "SU模型线稿"
+            and plan.data.get("细分类型") == "精细模型" and not (request or "").strip()
+            and isolated_facade(original)):
+        # Skip one initial interval of KSampler's int(steps / denoise) schedule.
+        return {8: .88, 12: .92, 16: .94}.get(steps, 1.0)
+    return 1.0
+
+
 class ArcRenderPrompt(ArcNode):
-    DESCRIPTION = "结合底图、参考图与场景信息整理绘图提示词，输出供颜色匹配节点使用的强度值。"
+    DESCRIPTION = "输出实际绘图词、调色和末次降噪强度。原文直通时跳过生成与文本修正。"
 
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {
             "plan": port("ARC_RENDER"),
-            "generated": port(tip="文本生成节点输出的绘图提示词。"),
+            "generated": port(lazy=True, tip="文本生成节点输出的绘图提示词。仅开启优化时读取。"),
             "original": port("IMAGE", tip="用于判断构图、视域和线条的原始底图。"),
             "reference": port("IMAGE", tip="提供色彩、光照和材质信息的风格参考图。"),
             "ceiling": port(lazy=True, tip="室内体块使用的参考顶棚描述。没有可见顶棚时填写 NONE。"),
@@ -484,16 +539,27 @@ class ArcRenderPrompt(ArcNode):
                                                "tooltip": "-1 使用自动调色。0 关闭颜色校正，1 为完整校正。"}),
             "scene_refinement": ("BOOLEAN", {"default": False, "label_on": "开启", "label_off": "关闭",
                                              "tooltip": "根据场景与已有描述局部修正绘图词。填写人工要求时跳过。"}),
+            "steps": port("INT", tip="与末次采样器共用输入控制的步数。"),
+            "framing": port("FLOAT", tip="接输入控制的构图保护设定。自动时根据场景和步数计算，手动时直接生效。"),
         }}
 
-    RETURN_TYPES = ("STRING", "FLOAT")
-    RETURN_NAMES = ("实际绘图词", "调色强度")
+    RETURN_TYPES = ("STRING", "FLOAT", "FLOAT")
+    RETURN_NAMES = ("实际绘图词", "调色强度", "末次降噪强度")
 
     def check_lazy_status(self, plan, ceiling=None, **kwargs):
-        return ["ceiling"] if plan.reference_check == 2 and ceiling is None else []
+        if plan.direct:
+            return []
+        names = ["generated"] if "generated" in kwargs and kwargs["generated"] is None else []
+        if plan.reference_check == 2 and ceiling is None:
+            names.append("ceiling")
+        return names
 
     def run(self, plan, generated, original, reference, request, figures, ceiling=None, style=None,
-            manual_color_strength=-1.0, scene_refinement=False):
+            manual_color_strength=-1.0, scene_refinement=False, steps=12, framing=1.0):
+        denoise = resolve_framing(steps, framing, plan, original, request)
+        if plan.direct:
+            mix = automatic_mix(plan.data, reference)
+            return request, controls.color_strength(mix, manual_color_strength), denoise
         text, mix = finish_prompt(generated, plan.slot, plan.data, original, reference,
                                   ceiling or "", request, figures, refine=scene_refinement)
         text = finalize(text, plan.slot, plan.data, request, figures)
@@ -505,10 +571,11 @@ class ArcRenderPrompt(ArcNode):
             text = style.complete(text)
         if scene_refinement and not (request or "").strip():
             text = refine_scene(text, plan.slot, plan.data, original, ceiling, style)
-        return text, controls.color_strength(mix, manual_color_strength)
+        return text, controls.color_strength(mix, manual_color_strength), denoise
 
 
 class ArcRenderQuality(ArcNode):
+    DEPRECATED = True
     DESCRIPTION = "输出采样步数。可为两侧开阔的建筑精模提供轻量构图保护，需接入底图潜空间。"
 
     @classmethod
@@ -527,13 +594,7 @@ class ArcRenderQuality(ArcNode):
 
     def run(self, quality, plan=None, original=None, request="", protect_framing=False):
         steps = 12 if quality == "快速预览 · 12 步" else 16
-        if (protect_framing and plan is not None and plan.slot == 0
-                and plan.data.get("线稿类型") == "SU模型线稿" and plan.data.get("细分类型") == "精细模型"
-                and not (request or "").strip() and isolated_facade(original)):
-            # KSampler uses the last steps of an int(steps / denoise) schedule.
-            # Skip one initial interval, keeping every sampling evaluation.
-            return steps, .92 if steps == 12 else .94
-        return steps, 1.0
+        return steps, resolve_framing(steps, -1.0 if protect_framing else 1.0, plan, original, request)
 
 
 NODES = {
