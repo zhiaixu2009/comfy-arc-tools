@@ -56,7 +56,7 @@ class ArcNode:
 
 
 class ArcInputControl(ArcNode):
-    DESCRIPTION = "统一设置参考图、底图分类、采样和用户提示词。关闭提示词优化时，直接使用输入原文。"
+    DESCRIPTION = "统一设置参考图、底图分类、成图分辨率、采样和用户提示词。关闭提示词优化时，直接使用输入原文。"
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -73,10 +73,12 @@ class ArcInputControl(ArcNode):
                 "tooltip": "提示词优化开关。开启时自动生成绘图词。关闭时跳过分类、清稿和反推，直接编码原文。"}),
             "user_prompt": ("STRING", {"default": "", "multiline": True, "dynamicPrompts": False,
                 "tooltip": "用户提示词。开启优化时优先满足此要求，关闭优化时完整传递原文，包括换行和空白。"}),
+            "resolution": (list(controls.RESOLUTION), {"default": "高",
+                "tooltip": "分辨率。成图长边为高 2560、中 2048、低 1536 像素。与采样步数和风格参考图尺寸独立。"}),
         }}
 
-    RETURN_TYPES = ("INT", "FLOAT", "STRING", "INT", "FLOAT", "STRING", "BOOLEAN")
-    RETURN_NAMES = ("参考图增强强度", "参考图颜色校正", "底图控制", "末次采样步数", "构图保护设定", "用户提示词", "提示词优化开关")
+    RETURN_TYPES = ("INT", "FLOAT", "STRING", "INT", "FLOAT", "STRING", "BOOLEAN", "INT")
+    RETURN_NAMES = ("参考图增强强度", "参考图颜色校正", "底图控制", "末次采样步数", "构图保护设定", "用户提示词", "提示词优化开关", "成图长边")
     run = staticmethod(controls.values)
 
 
