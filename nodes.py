@@ -6,11 +6,12 @@ from typing import NamedTuple
 from comfy_execution.graph import ExecutionBlocker
 from . import routing as routes
 from . import controls, similarity
-from .render import restore_detail, roof_prompt, finish_prompt, guide_instruction, refine_scene, flat_midtones
+from .render import (restore_detail, roof_prompt, finish_prompt, guide_instruction, refine_scene,
+                     flat_midtones, isolated_facade)
 from .instructions import prepare, finalize, figure_hint
 from .presets import PRESETS
 from .reference import prepare_reference
-from .style import select, is_gradient, nearby_people
+from .style import select, is_gradient
 
 
 def port(kind="STRING", *, lazy=False, tip=""):
@@ -381,11 +382,11 @@ class ArcAdaptiveBrief(ArcDesignBrief):
             survey=kw.get("survey"), gradient=kw.get("gradient"), street=kw.get("street"),
             night=kw.get("night"), sketch_notes=kw.get("sketch_notes"), street_notes=kw.get("street_notes"))
         # Scope each observation to its source, before the two-image prompt is composed.
-        light, separator, observation = (kw.get("night") or "").partition("|")
+        light, separator, _ = (kw.get("night") or "").partition("|")
         if (plan.slot == 0 and style.template == "architecture" and not request.strip() and not hint
                 and plan.data.get("线稿类型") == "SU模型线稿" and plan.data.get("细分类型") == "精细模型"
                 and separator and light.strip() == "其他"):
-            near = nearby_people(observation.strip())
+            near = style.nearby
             if near:
                 template += (
                     "\n参考图2中已经独立确认的近景人物与环境如下。先把这条观察写到绘图词开头，再按上文交代主体。"
@@ -508,17 +509,31 @@ class ArcRenderPrompt(ArcNode):
 
 
 class ArcRenderQuality(ArcNode):
-    DESCRIPTION = "输出采样步数整数。将输出连接到采样器的 steps 输入。"
+    DESCRIPTION = "输出采样步数。可为两侧开阔的建筑精模提供轻量构图保护，需接入底图潜空间。"
 
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {"quality": (["正式出图 · 16 步", "快速预览 · 12 步"],
-                                         {"tooltip": "切换采样步数，图像尺寸和其他采样参数由下游节点设置。"})}}
-    RETURN_TYPES = ("INT",)
-    RETURN_NAMES = ("末次采样步数",)
+                                         {"tooltip": "切换采样步数，图像尺寸由下游节点设置。"})},
+                "optional": {
+                    "plan": port("ARC_RENDER", tip="最终成图方案，仅建筑精模参与构图判断。"),
+                    "original": port("IMAGE", tip="与采样底图对应的原稿，用于判断主体边缘和两侧留白。"),
+                    "request": port(tip="接入用户原始要求。手动编辑时跳过自动构图调整。"),
+                    "protect_framing": ("BOOLEAN", {"default": False,
+                        "tooltip": "使用底图编码的潜空间时，可接到 KSampler 的 denoise。其余情况输出 1。"}),
+                }}
+    RETURN_TYPES = ("INT", "FLOAT")
+    RETURN_NAMES = ("末次采样步数", "末次降噪强度")
 
-    def run(self, quality):
-        return (12 if quality == "快速预览 · 12 步" else 16,)
+    def run(self, quality, plan=None, original=None, request="", protect_framing=False):
+        steps = 12 if quality == "快速预览 · 12 步" else 16
+        if (protect_framing and plan is not None and plan.slot == 0
+                and plan.data.get("线稿类型") == "SU模型线稿" and plan.data.get("细分类型") == "精细模型"
+                and not (request or "").strip() and isolated_facade(original)):
+            # KSampler uses the last steps of an int(steps / denoise) schedule.
+            # Skip one initial interval, keeping every sampling evaluation.
+            return steps, .92 if steps == 12 else .94
+        return steps, 1.0
 
 
 NODES = {

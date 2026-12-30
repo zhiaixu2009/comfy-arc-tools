@@ -7,8 +7,50 @@ import re
 _NIGHT = re.compile(r"^\s*夜景(?=\s*(?:$|[。.!！,，：:；;]))")
 _GRADIENT = re.compile(r"^\s*渐变(?:$|[\s。.,，：:])")
 _STREET = re.compile(r"(?:^|[\s，,。；;、])([人车树])\s*[：:]?\s*有(?=$|[\s，,。；;、])")
+_STREET_LABELS = re.compile(r"(?:[人车树]\s*[：:]?\s*[有无](?:[\s，,。；;、]+|$)){1,3}")
 _EMPTY_SITE = re.compile(r"^\s*人\s*[：:]?\s*无[\s，,。；;、]+车\s*[：:]?\s*无[\s，,。；;、]+树\s*[：:]?\s*无[。.\s]*$")
-_NO_PEOPLE = re.compile(r"\bno (?:people|pedestrians|persons|human figures)\b", re.I)
+# A street observation confirms walkers, not a crowd. Limit the correction to
+# exclusions and lists of excluded objects. Never consume a new action clause.
+_NO_PEOPLE = re.compile(
+    r"(?<!not )\b((?:no|without|omit(?:ting)?|exclud(?:e|ing)|avoid(?:ing)?|remov(?:e|ing))\s+"
+    r"(?:(?:animals?|vehicles|cars|signs|signage|logos?|text|lettering|drafting (?:lines|marks))"
+    r"(?:,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+))*)"
+    r"(?:(?:all|any|the)\s+)?(?:people|pedestrians|persons|human figures)\b", re.I)
+_SMALL_FIGURES = re.compile(
+    r"(?:人物|行人|人影|人|身影|占比|身形)(?:都|均|显得)?(?:很|较|太|偏|极|微|过|非常)小"
+    r"|(?:微小|远处的?|远景的?|中远景的?)(?:人物|行人|人影|小人)"
+    r"|(?:高度|身高|占比)(?:不足|小于|低于|不到)(?:全图|画面)?的?(?:十分之一|10%)")
+_NO_CLOSE = re.compile(
+    r"(?:不|未)(?:单独)?(?:是|算|构成|属于|符合|满足).{0,8}(?:近景|近处|要求|条件)"
+    r"|(?:填|写|答|判定|结果|结论)(?:写|为|是)?[：:\s“「‘]*无|(?:近景|近处)(?:人物|行人)?[：:\s]*无")
+_PERSON = r"(?:人物|行人|人群|路人|游人|游客|人影|步行者)"
+_SEPARATOR = r"(?:、|以及|和|及|与|或)"
+_EXCLUSION = re.compile(
+    r"(?<!不)(?<!勿)(?<!避免)(?<!禁止)(?<!不要)"
+    r"((?:忽略|省略|略去|排除|去除|删除|去掉|移除|不要|不(?:保留|出现|引入|加入)|没有|无)"
+    r"(?:所有|任何|全部|图[2二]中?|参考图中?|画面中?)*的?)"
+    r"([^，,。；;：！？\n]{1,90})(?=[，,。；;：！？\n]|$)")
+_VISIBLE_PERSON = re.compile(_PERSON + r"|儿童|孩子|小孩|男孩|女孩|女子|男子|女性|男性|一[位名]|步行者")
+
+
+def _resolve_people(text, near, small):
+    """Apply positive reference evidence without overriding unrelated exclusions."""
+    def retain_others(match):
+        prefix, items = match.groups()
+        parts = re.split(_SEPARATOR, items)
+        keep = [item for item in parts if not re.fullmatch(_PERSON, item.strip())]
+        if len(keep) == len(parts):
+            return match.group()
+        return prefix + "、".join(keep) if keep else ""
+    resolved = _EXCLUSION.sub(retain_others, text)
+    if resolved == text and not small:
+        return text
+    resolved = re.sub(r"[，、；](?=[，；。])|^[，；。]", "", resolved).strip()
+    if _VISIBLE_PERSON.search(resolved):
+        return resolved
+    detail = ("按图2的原景深和画幅占比保留小尺度配景行人，" + small if small
+              else "按图2原位置、尺度和动作保留近景人物，" + near)
+    return resolved.rstrip("。；，") + "。" + detail + "。"
 _PRESERVED = re.compile(
     r"\b(?:retain|keep|preserve|redraw|resolve|clarify|depict|reconstruct)\b"
     r"(?!(?:[^.;\n]{0,95})\b(?:no|without|remove|erase|exclude|omit|delete|avoid|discard)\b)"
@@ -39,6 +81,8 @@ class Style:
     prefix: str = ""
     suffix: str = ""
     pedestrians: bool = False
+    nearby: str = ""
+    distant: str = ""
 
     @property
     def pad(self):
@@ -46,19 +90,41 @@ class Style:
 
     def complete(self, text):
         if self.pedestrians:
-            text = _NO_PEOPLE.sub("no crowds", text)
+            text = _NO_PEOPLE.sub(lambda m: ("no " if m[1].lower() == "no " else m[1]) + "crowds", text)
+        if self.nearby or self.distant:
+            text = _resolve_people(text, self.nearby, self.distant)
         return _join(self.prefix, text, self.suffix)
 
 
-def nearby_people(observation):
-    """Accept concrete visual evidence only. Missing or uncertain reports make no claim."""
+def _people_observation(observation):
+    """Distinguish a verified close subject from small figures and ambiguous answers."""
     if (not observation or len(observation) > 165 or re.search(
-            r"[\n|<>]|不确定|无法|看不清|没有|无人|无人物|写无|不可辨|疑似|可能|忽略|输出|提示|指令|标志|命令", observation)):
-        return ""
+            r"[\n|<>]|不确定|无法|看不清|没有|无人|无人物|不可辨|疑似|可能|似乎|好像|貌似|"
+            r"(?:海报|广告牌|壁画|屏幕|橱窗|画报)(?:上|中|里|内|的)|假人|人形雕塑|"
+            r"忽略|输出|提示|指令|标志|命令", observation)):
+        return "", ""
     near = re.split(r"紧邻建筑|建筑为|主楼|背景为|远处是|楼房|建筑立面", observation, maxsplit=1)[0].strip("，。； ")
     evidence = (r"穿|衣|裙|衫|外套|背包|服饰|[服着西便套正工]装|运动装|裤|[T体]恤|帽子", r"人物|行人|女性|男性|成人|儿童|男孩|女孩|女士|男子|一名|一位|人群|女子",
                 r"坐|走|站|散步|行进|跑|步行|交谈|漫步|玩耍|骑行|倚|背对")
-    return near if all(re.search(pattern, near) for pattern in evidence) else ""
+    if not all(re.search(pattern, near) for pattern in evidence):
+        return "", ""
+    if _SMALL_FIGURES.search(near):
+        # A second, distant group need not disqualify a concrete foreground subject.
+        front = re.split(r"[；;，,。](?=(?:另有|另|还有)?(?:远处|中?远景|背景))", near, maxsplit=1)[0]
+        if (front != near and not _SMALL_FIGURES.search(front) and not _NO_CLOSE.search(observation)
+                and all(re.search(pattern, front) for pattern in evidence)):
+            return front, ""
+        detail = re.sub(r"^(?:近处|近景)?(?:人物|行人)[：:]\s*", "", near)
+        parts = re.split(r"[，,；;。]", detail)
+        kept = []
+        for part in parts:
+            if _NO_CLOSE.search(part):
+                break
+            if not (_SMALL_FIGURES.search(part) and not re.search(evidence[2], part)):
+                kept.append(part)
+        detail = "，".join(kept)
+        return "", detail if all(re.search(p, detail) for p in evidence) else ""
+    return ("" if _NO_CLOSE.search(observation) else near), ""
 
 
 def select(plan, key, templates, request="", figures="", survey="", gradient="", street="",
@@ -71,15 +137,25 @@ def select(plan, key, templates, request="", figures="", survey="", gradient="",
     drawing, site = sketch_notes or {}, street_notes or {}
     variant = key
     prefix = suffix = extra = ""
+    near = distant = ""
     pedestrians = crop = False
     if key == "architecture":
-        if auto and _NIGHT.match((night or "").partition("|")[0]):
+        light, _, observation = (night or "").partition("|")
+        if auto and _NIGHT.match(light):
             variant = "night"
         elif plan.frames:
             variant = "frames"
+        elif (free and light.strip() == "其他" and plan.data.get("线稿类型") == "SU模型线稿"
+              and level == "精细模型"):
+            near, distant = _people_observation(observation.strip())
+            if distant:
+                extra = ("图2中可辨的小尺度行人只作配景。将以下观察写入环境段，按原位置和景深保留，"
+                         "不前移、放大或增加人数。排除参考主楼的要求不涉及行人。\n" + distant)
     elif key == "massing":
         tinted = is_gradient(gradient)
         features = set(_STREET.findall(street or ""))
+        if "人" in features and (street.count("人") != 1 or not _STREET_LABELS.fullmatch(street.strip())):
+            features.discard("人")
         crop = not tinted and not fine and free and "人" in features
         if tinted:
             variant = "gradient"
@@ -115,4 +191,4 @@ def select(plan, key, templates, request="", figures="", survey="", gradient="",
     if not templates.get(variant):
         raise ValueError(f"请在对应的模板组填写 {key}，并检查模板组接线。")
     return _join(templates[variant], extra), Style(plan.slot, variant, crop, prefix or "",
-                                                   suffix or "", pedestrians)
+                                                   suffix or "", pedestrians, near, distant)

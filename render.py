@@ -649,6 +649,32 @@ def _snow_slope(text, original):
     return text.replace("草径与林间地面", "覆雪的林间小径")
 
 
+def isolated_facade(original):
+    """Detect a concentrated elevation with open margins on both sides.
+
+    Use sustained vertical contrast rather than sky colour or a particular
+    facade material. A lone stroke or a blank sketch is insufficient.
+    """
+    if original is None or original.shape[0] != 1 or min(original.shape[1:3]) < 64:
+        return False
+    rgb = cv2.resize(_sample(original, 512, 840), (420, 256), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    # Mature landscaping and other buildings at the frame edges already
+    # supply spatial context. Don't tie their appearance to a model preview.
+    sides = np.abs(cv2.Sobel(gray[36:208], cv2.CV_32F, 1, 0)) > .14
+    if max(sides[:, :50].mean(), sides[:, -50:].mean()) > .05:
+        return False
+    gray = gray[48:192]
+    dx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0))
+    dy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1))
+    edges = (dx > .14) & (dx > 2 * dy)
+    cols = np.flatnonzero(edges.mean(axis=0) > .15)
+    if len(cols) < 12 or np.mean(edges.any(axis=1)) < .45:
+        return False
+    left, right = cols[0] / gray.shape[1], (cols[-1] + 1) / gray.shape[1]
+    return bool(left >= .12 and right <= .88 and .16 <= right - left <= .65)
+
+
 def flat_midtones(original):
     """Look for sustained flat grey strips, where shade and cladding can be ambiguous."""
     if original is None:
