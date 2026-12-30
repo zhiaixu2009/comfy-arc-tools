@@ -126,9 +126,13 @@ class ArcDesignInput(ArcNode):
             return ReviewInput(data, "原文直通", direct=True), "", note
         data = routes.classify_controlled(classification, target, preparation, design, drawing)
         mode = routes.review_mode(data, routes.image_hint(image, data))
+        automatic = target == routes.TARGETS[0] and design == drawing == -1
+        if (automatic and mode == "室内与庭院" and data.get("细分类型") == "手绘草图"
+                and space.strip() and routes.has_mixed_strokes(image)):
+            space = ("手绘草图先判断观察者位置。若侧墙和顶地面共同向远处收拢、房间内壁围绕观察者，即使只用几笔示意家具，也归室内。"
+                     "若能看到独立建筑的外轮廓和落地点才归外观。忽略箭头和标注。" + space)
         questions = {"彩色室内": color, "黑白描边": ink, "室内与庭院": space,
                      "建筑视角": view, "独立模型视角": view, "体块空间": volume, "场地完成度": site}
-        automatic = target == routes.TARGETS[0] and design == drawing == -1
         raw = classification if automatic else json.dumps(data, ensure_ascii=False)
         return ReviewInput(data, mode), questions.get(mode, ""), raw
 
@@ -508,10 +512,18 @@ class ArcReferenceViews(ArcNode):
         else:
             edge, level = preset, "关闭"
             note = f"相似度关闭 · 预设 {edge} px"
+        analysis, sample = prepare_reference(base, reference, pad, crop, edge)
         if sampling != "自动":
             note += f" · 手动取样范围 {sampling}"
+        elif crop and style.local_material and manual_edge < 0 and edge >= 256:
+            # Keep facade detail without a second building silhouette. The downstream
+            # resize still targets the chosen edge, independent of this field of view.
+            width = edge // 2
+            start = (edge - width) // 2
+            sample = sample[:, start:start + width, start:start + width, :]
+            note += " · 手绘体块局部材质取样"
         note = "\n".join(x for x in (selection, note) if x)
-        return (*prepare_reference(base, reference, pad, crop, edge), edge, score, level, note)
+        return analysis, sample, edge, score, level, note
 
 
 def resolve_framing(steps, framing, plan, original, request):

@@ -233,6 +233,25 @@ def image_hint(image, scene):
     return ""
 
 
+def has_mixed_strokes(image):
+    """Gate a room-perspective hint, without classifying the scene from its strokes."""
+    import cv2
+    import numpy as np
+
+    rgb = image[0, :, :, :3]
+    if hasattr(rgb, "detach"):
+        rgb = rgb.detach().float().cpu().numpy()
+    h, w = rgb.shape[:2]
+    scale = min(1, 512 / max(h, w))
+    if scale < 1:
+        rgb = cv2.resize(rgb, (max(1, round(w * scale)), max(1, round(h * scale))),
+                         interpolation=cv2.INTER_AREA)
+    gray = rgb.mean(axis=2)
+    dx, dy = (np.abs(np.diff(gray, axis=i)).sum() for i in (1, 0))
+    # Leave a one-directional silhouette to the original, neutral space question.
+    return bool(2 * min(dx, dy) > max(dx, dy))
+
+
 def has_color_fills(image):
     """Detect broad areas of flat color on a fine drawing, ignoring paper tint and isolated strokes."""
     import numpy as np

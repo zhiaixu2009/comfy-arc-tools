@@ -55,6 +55,11 @@ _PRESERVED = re.compile(
     r"\b(?:retain|keep|preserve|redraw|resolve|clarify|depict|reconstruct)\b"
     r"(?!(?:[^.;\n]{0,95})\b(?:no|without|remove|erase|exclude|omit|delete|avoid|discard)\b)"
     r"[^.;\n]{0,95}\b(?:human figures?|people|pedestrians?|persons?|walkers?|couple|man|woman)\b", re.I)
+_EXISTING_PEOPLE = re.compile(
+    r"(?<!not )(?<!never )\b(?:render|draw|keep(?:ing)?|retain(?:ing)?|preserv(?:e|ing))\s+"
+    r"(?:only\s+)?(?:the\s+)?(?:existing|original|sketched|drawn)\s+"
+    r"(?!(?:[^,.;\n]{0,52})\b(?:no|without|remove|erase|exclude|omit|avoid|add|new|extra)\b)"
+    r"(?:[\w-]+\s+){0,5}(?:human figures?|people|pedestrians?|persons?|walkers?|man|woman)\b", re.I)
 _WINDOW = r"\b(?:windows?|glazing|fenestration)\b"
 _VISIBLE = re.compile(r"(?<!no )(?<!without )(?<!no visible )(?<!no exterior )" + _WINDOW
                       + r"|(?<!无)(?<!没有)(?:窗|玻璃)", re.I)
@@ -83,6 +88,8 @@ class Style:
     pedestrians: bool = False
     nearby: str = ""
     distant: str = ""
+    drawn_site: bool = False
+    local_material: bool = False
 
     @property
     def pad(self):
@@ -93,7 +100,12 @@ class Style:
             text = _NO_PEOPLE.sub(lambda m: ("no " if m[1].lower() == "no " else m[1]) + "crowds", text)
         if self.nearby or self.distant:
             text = _resolve_people(text, self.nearby, self.distant)
-        return _join(self.prefix, text, self.suffix)
+        suffix = self.suffix
+        if self.drawn_site and suffix and _EXISTING_PEOPLE.search(text):
+            # Empty-site guidance must not remove an explicitly retained person.
+            suffix = re.sub(r"\bno people\b", "no additional people", suffix, flags=re.I)
+            suffix = re.sub(r"\bempty forecourt\b", "open forecourt", suffix, flags=re.I)
+        return _join(self.prefix, text, suffix)
 
 
 def _people_observation(observation):
@@ -132,6 +144,8 @@ def select(plan, key, templates, request="", figures="", survey="", gradient="",
     """Return the selected system text and the matching reference and editing instructions."""
     level = plan.data.get("细分类型") or "精细模型"
     sketch, fine = level == "手绘草图", level == "精细线稿"
+    auto_sketch = (sketch and plan.data.get("线稿类型") == "手绘线稿"
+                   and not plan.data.get("手动选择") and not plan.data.get("底图控制"))
     auto = not request.strip()
     free = auto and not figures.strip()
     drawing, site = sketch_notes or {}, street_notes or {}
@@ -145,6 +159,10 @@ def select(plan, key, templates, request="", figures="", survey="", gradient="",
             variant = "night"
         elif plan.frames:
             variant = "frames"
+        elif free and auto_sketch:
+            # A sparse redraw gives the sampler little context outside the outline.
+            # Keep the full scene for vision but avoid conditioning on a second silhouette.
+            crop = True
         elif (free and light.strip() == "其他" and plan.data.get("线稿类型") == "SU模型线稿"
               and level == "精细模型"):
             near, distant = _people_observation(observation.strip())
@@ -161,7 +179,7 @@ def select(plan, key, templates, request="", figures="", survey="", gradient="",
             variant = "gradient"
         elif sketch:
             extra = drawing.get("sketch")
-            if auto and _PRESERVED.search(survey or ""):
+            if auto and (_PRESERVED.search(survey or "") or _EXISTING_PEOPLE.search(survey or "")):
                 extra = _join(extra, drawing.get("figures"))
         elif fine or (level == "精细模型" and "人" not in features):
             variant = "openings"
@@ -191,4 +209,6 @@ def select(plan, key, templates, request="", figures="", survey="", gradient="",
     if not templates.get(variant):
         raise ValueError(f"请在对应的模板组填写 {key}，并检查模板组接线。")
     return _join(templates[variant], extra), Style(plan.slot, variant, crop, prefix or "",
-                                                   suffix or "", pedestrians, near, distant)
+                                                   suffix or "", pedestrians, near, distant,
+                                                   drawn_site=key == "massing" and (fine or sketch),
+                                                   local_material=key == "massing" and auto_sketch and crop)
