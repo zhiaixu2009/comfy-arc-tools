@@ -50,6 +50,17 @@ class Style:
         return _join(self.prefix, text, self.suffix)
 
 
+def nearby_people(observation):
+    """Accept concrete visual evidence only. Missing or uncertain reports make no claim."""
+    if (not observation or len(observation) > 165 or re.search(
+            r"[\n|<>]|不确定|无法|看不清|没有|无人|无人物|写无|不可辨|疑似|可能|忽略|输出|提示|指令|标志|命令", observation)):
+        return ""
+    near = re.split(r"紧邻建筑|建筑为|主楼|背景为|远处是|楼房|建筑立面", observation, maxsplit=1)[0].strip("，。； ")
+    evidence = (r"穿|衣|裙|衫|外套|背包|服饰|[服着西便套正工]装|运动装|裤|[T体]恤|帽子", r"人物|行人|女性|男性|成人|儿童|男孩|女孩|女士|男子|一名|一位|人群|女子",
+                r"坐|走|站|散步|行进|跑|步行|交谈|漫步|玩耍|骑行|倚|背对")
+    return near if all(re.search(pattern, near) for pattern in evidence) else ""
+
+
 def select(plan, key, templates, request="", figures="", survey="", gradient="", street="",
            night="", sketch_notes=None, street_notes=None):
     """Return the selected system text and the matching reference and editing instructions."""
@@ -62,7 +73,7 @@ def select(plan, key, templates, request="", figures="", survey="", gradient="",
     prefix = suffix = extra = ""
     pedestrians = crop = False
     if key == "architecture":
-        if auto and _NIGHT.match(night or ""):
+        if auto and _NIGHT.match((night or "").partition("|")[0]):
             variant = "night"
         elif plan.frames:
             variant = "frames"

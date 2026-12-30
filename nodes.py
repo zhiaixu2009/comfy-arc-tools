@@ -6,11 +6,11 @@ from typing import NamedTuple
 from comfy_execution.graph import ExecutionBlocker
 from . import routing as routes
 from . import controls, similarity
-from .render import restore_detail, roof_prompt, finish_prompt, guide_instruction, refine_scene
+from .render import restore_detail, roof_prompt, finish_prompt, guide_instruction, refine_scene, flat_midtones
 from .instructions import prepare, finalize, figure_hint
 from .presets import PRESETS
 from .reference import prepare_reference
-from .style import select, is_gradient
+from .style import select, is_gradient, nearby_people
 
 
 def port(kind="STRING", *, lazy=False, tip=""):
@@ -336,7 +336,7 @@ class ArcAdaptiveBrief(ArcDesignBrief):
                     "survey": port(lazy=True, tip="底图清稿记录，仅用于手绘草图。"),
                     "gradient": port(lazy=True, tip="跨楼层色彩渐变判断，回答渐变或其他。"),
                     "street": port(lazy=True, tip="参考图地面配景，例如人有 车无 树有。"),
-                    "night": port(lazy=True, tip="夜间照明判断，回答夜景或其他。"),
+                    "night": port(lazy=True, tip="时段判断，回答夜景或其他。可用竖线追加近景人物观察，无明确近景人物填无。"),
                     **{k: common[k] for k in ("roof", "figures", "boxes")},
                 }}
 
@@ -380,6 +380,23 @@ class ArcAdaptiveBrief(ArcDesignBrief):
             plan, SLOTS[plan.slot], kw.get(group) or {}, request, hint,
             survey=kw.get("survey"), gradient=kw.get("gradient"), street=kw.get("street"),
             night=kw.get("night"), sketch_notes=kw.get("sketch_notes"), street_notes=kw.get("street_notes"))
+        # Scope each observation to its source, before the two-image prompt is composed.
+        light, separator, observation = (kw.get("night") or "").partition("|")
+        if (plan.slot == 0 and style.template == "architecture" and not request.strip() and not hint
+                and plan.data.get("线稿类型") == "SU模型线稿" and plan.data.get("细分类型") == "精细模型"
+                and separator and light.strip() == "其他"):
+            near = nearby_people(observation.strip())
+            if near:
+                template += (
+                    "\n参考图2中已经独立确认的近景人物与环境如下。先把这条观察写到绘图词开头，再按上文交代主体。"
+                    "必须按原位置、尺度、动作保留这些可见人物和脚下的真实空间层次。排除参考图主楼的要求只针对建筑，"
+                    "不能排除户外人物。保留底图明确的道路边界，让近处的示意空地承接参考图前景。\n" + near
+                )
+            if flat_midtones(kw.get("original")):
+                template += (
+                    "\n核实图1外墙转角两侧受光。仅有明暗变化的背阴面沿用相邻墙面原材质，连续平整，"
+                    "只保留底图已有的开口、分缝和明确的材料分界。不得凭阴影另设饰面或增加竖向条纹。"
+                )
         result = self.brief(plan, request, template, hint, kw.get("roof"))
         label = {"night": "夜景", "frames": "成排窗框", "gradient": "渐变立面",
                  "openings": "已有开口"}.get(style.template, "常规")

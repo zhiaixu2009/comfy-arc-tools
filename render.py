@@ -649,6 +649,20 @@ def _snow_slope(text, original):
     return text.replace("草径与林间地面", "覆雪的林间小径")
 
 
+def flat_midtones(original):
+    """Look for sustained flat grey strips, where shade and cladding can be ambiguous."""
+    if original is None:
+        return False
+    grid = _sample(original, 150, 240)
+    wall = grid[len(grid) // 5:3 * len(grid) // 4]
+    if not wall.size:
+        return False
+    gray = (np.ptp(wall, axis=2) < .03) & (wall[:, :, 0] > .42) & (wall[:, :, 0] < .88)
+    spread = cv2.dilate(wall, _kernel(3)) - cv2.erode(wall, _kernel(3))
+    tall = np.mean(gray & (spread.max(2) < .055), axis=0) > .55
+    return bool(np.mean(tall) > .018)
+
+
 def refine_scene(text, index, scene, original, ceiling, style):
     """Optional local edits to an automatic brief. Leave other materials and templates alone."""
     kind, level = scene.get("线稿类型"), scene.get("细分类型")
