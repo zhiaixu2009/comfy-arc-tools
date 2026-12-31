@@ -10,7 +10,7 @@ from .render import (restore_detail, roof_prompt, finish_prompt, guide_instructi
                      flat_midtones, isolated_facade, automatic_mix)
 from .instructions import prepare, finalize, figure_hint
 from .presets import PRESETS
-from .reference import prepare_reference
+from .reference import prepare_reference, curved_massing_base
 from .style import Style, select, is_gradient, use_elevation
 
 
@@ -389,6 +389,7 @@ class ArcAdaptiveBrief(ArcDesignBrief):
                     "street": port(lazy=True, tip="参考图地面配景，例如人有 车无 树有。"),
                     "night": port(lazy=True, tip="时段判断，回答夜景或其他。可用竖线追加近景人物观察，无明确近景人物填无。"),
                     **{k: common[k] for k in ("roof", "figures", "boxes")},
+                    "curve": port(lazy=True, tip="仅在自动模型立面迁移时复核参考图的曲线与弧角，回答有或无。"),
                 }}
 
     RETURN_TYPES = ArcDesignBrief.RETURN_TYPES + ("ARC_STYLE", "STRING")
@@ -419,10 +420,13 @@ class ArcAdaptiveBrief(ArcDesignBrief):
                 return pending
             hint = self.people_hint(plan, request, people_mode, kw)
             if use_elevation(plan, kw.get("massing"), kw.get("gradient")):
-                site = (kw.get("street_notes") or {}).get("site")
-                if site and not request.strip() and not hint.strip() and "street" in kw and kw["street"] is None:
-                    return ["street"]
-                return []
+                if request.strip() or hint.strip():
+                    return []
+                if (kw.get("street_notes") or {}).get("site"):
+                    names.append("street")
+                if kw["massing"].get("curved"):
+                    names.append("curve")
+                return [k for k in names if k in kw and kw[k] is None]
             plain = not is_gradient(kw.get("gradient"))
             if plain and level == "手绘草图" and not request.strip():
                 names.append("survey")
@@ -439,7 +443,8 @@ class ArcAdaptiveBrief(ArcDesignBrief):
         template, style = select(
             plan, SLOTS[plan.slot], kw.get(group) or {}, request, hint,
             survey=kw.get("survey"), gradient=kw.get("gradient"), street=kw.get("street"),
-            night=kw.get("night"), sketch_notes=kw.get("sketch_notes"), street_notes=kw.get("street_notes"))
+            night=kw.get("night"), sketch_notes=kw.get("sketch_notes"), street_notes=kw.get("street_notes"),
+            curve=kw.get("curve"))
         # Scope each observation to its source, before the two-image prompt is composed.
         light, separator, _ = (kw.get("night") or "").partition("|")
         if (plan.slot == 0 and style.template == "architecture" and not request.strip() and not hint
@@ -461,8 +466,10 @@ class ArcAdaptiveBrief(ArcDesignBrief):
         label = {"night": "夜景", "frames": "成排窗框", "gradient": "渐变立面",
                  "openings": "已有开口", "elevation": "模型立面整体迁移"}.get(style.template, "常规")
         parts = [TEMPLATES[SLOTS[plan.slot]], label]
+        if style.curved:
+            parts.append("曲面轮廓")
         if (style.template == "elevation" and plan.towers == "双塔" and not request.strip()
-                and kw[group].get("elevation_shared")):
+                and kw[group].get("curved_shared" if style.curved else "elevation_shared")):
             parts.append("双塔共用模数")
         if plan.data.get("线稿类型") == "手绘线稿":
             parts.append(plan.data["细分类型"])
@@ -501,8 +508,8 @@ class ArcReferenceViews(ArcNode):
             "selection": port(tip="可接入选词说明，与相似度和实际长边一起预览。"),
         }}
 
-    RETURN_TYPES = ("IMAGE", "IMAGE", "INT", "FLOAT", "STRING", "STRING")
-    RETURN_NAMES = ("反推参考", "采样参考", "采样参考长边", "相似度", "相似档位", "执行说明")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "INT", "FLOAT", "STRING", "STRING", "IMAGE")
+    RETURN_NAMES = ("反推参考", "采样参考", "采样参考长边", "相似度", "相似档位", "执行说明", "采样底图")
 
     def run(self, base, reference, vision, sampling, detail_edge, massing_edge, default_edge, style=None,
             manual_edge=-1, similarity_control=False, medium_threshold=0.55, high_threshold=0.80, selection=""):
@@ -531,8 +538,12 @@ class ArcReferenceViews(ArcNode):
             start = (edge - width) // 2
             sample = sample[:, start:start + width, start:start + width, :]
             note += " · 手绘体块局部材质取样"
+        render_base = base
+        if slot == 1 and getattr(style, "curved", False):
+            render_base = curved_massing_base(base)
+            note += " · 白模转角柔化" if render_base is not base else " · 沿用原底图"
         note = "\n".join(x for x in (selection, note) if x)
-        return analysis, sample, edge, score, level, note
+        return analysis, sample, edge, score, level, note, render_base
 
 
 def resolve_framing(steps, framing, plan, original, request):

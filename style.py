@@ -6,6 +6,7 @@ import re
 # Match complete short answers. A mention of an option in an explanation is not a vote.
 _NIGHT = re.compile(r"^\s*夜景(?=\s*(?:$|[。.!！,，：:；;]))")
 _GRADIENT = re.compile(r"^\s*渐变(?:$|[\s。.,，：:])")
+_CURVE = re.compile(r"^\s*有\s*(?:$|[。.!！,，])")
 _STREET = re.compile(r"(?:^|[\s，,。；;、])([人车树])\s*[：:]?\s*有(?=$|[\s，,。；;、])")
 _STREET_LABELS = re.compile(r"(?:[人车树]\s*[：:]?\s*[有无](?:[\s，,。；;、]+|$)){1,3}")
 _EMPTY_SITE = re.compile(r"^\s*人\s*[：:]?\s*无[\s，,。；;、]+车\s*[：:]?\s*无[\s，,。；;、]+树\s*[：:]?\s*无[。.\s]*$")
@@ -96,6 +97,7 @@ class Style:
     distant: str = ""
     drawn_site: bool = False
     local_material: bool = False
+    curved: bool = False
 
     @property
     def pad(self):
@@ -146,7 +148,7 @@ def _people_observation(observation):
 
 
 def select(plan, key, templates, request="", figures="", survey="", gradient="", street="",
-           night="", sketch_notes=None, street_notes=None):
+           night="", sketch_notes=None, street_notes=None, curve=""):
     """Return the selected system text and the matching reference and editing instructions."""
     level = plan.data.get("细分类型") or "精细模型"
     sketch, fine = level == "手绘草图", level == "精细线稿"
@@ -178,13 +180,15 @@ def select(plan, key, templates, request="", figures="", survey="", gradient="",
     elif key == "massing":
         if use_elevation(plan, templates, gradient):
             # Read the whole elevation but do not condition the sampler on a second skyline.
-            lead = templates.get("elevation_lead", "") if auto and level == "体块模型" else ""
+            curved = bool(free and templates.get("curved") and _CURVE.match(curve or ""))
+            name = "curved" if curved else "elevation"
+            lead = templates.get(name + "_lead", "") if auto and level == "体块模型" else ""
             # Only a complete negative survey can enable optional background guidance.
             # No individual street label implies a camera position or a framing element.
             context = site.get("site", "") if free and _EMPTY_SITE.fullmatch(street or "") else ""
-            shared = templates.get("elevation_shared") if auto and plan.towers == "双塔" else ""
-            return _join(templates["elevation"], shared), Style(
-                plan.slot, "elevation", crop=free, prefix=lead, suffix=context)
+            shared = templates.get(name + "_shared") if auto and plan.towers == "双塔" else ""
+            return _join(templates[name], shared), Style(
+                plan.slot, "elevation", crop=free, prefix=lead, suffix=context, curved=curved)
         tinted = is_gradient(gradient)
         features = set(_STREET.findall(street or ""))
         if "人" in features and (street.count("人") != 1 or not _STREET_LABELS.fullmatch(street.strip())):

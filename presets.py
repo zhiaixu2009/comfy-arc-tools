@@ -4,16 +4,24 @@
 class _TextGroup:
     CATEGORY = "arc-tools / 文本分组"
     FUNCTION = "run"
+    OPTIONAL = {}
 
     @classmethod
-    def INPUT_TYPES(cls):
-        return {"required": {
+    def _ports(cls, fields):
+        return {
             key: ("STRING", {
                 "default": "", "multiline": True, "dynamicPrompts": False,
                 "placeholder": label,
                 "tooltip": f"填写或连接{label}的{cls.KIND}。保留原文和换行。",
-            }) for key, label in cls.FIELDS.items()
-        }}
+            }) for key, label in fields.items()
+        }
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        inputs = {"required": cls._ports(cls.FIELDS)}
+        if cls.OPTIONAL:
+            inputs["optional"] = cls._ports(cls.OPTIONAL)
+        return inputs
 
     def run(self, **kw):
         return ({key: kw.get(key, "") for key in self.FIELDS},)
@@ -25,11 +33,12 @@ class _Questions(_TextGroup):
 
     def __init_subclass__(cls):
         super().__init_subclass__()
-        cls.RETURN_TYPES = ("STRING",) * len(cls.FIELDS)
-        cls.RETURN_NAMES = tuple(cls.FIELDS.values())
+        cls.QUESTIONS = {**cls.FIELDS, **cls.OPTIONAL}
+        cls.RETURN_TYPES = ("STRING",) * len(cls.QUESTIONS)
+        cls.RETURN_NAMES = tuple(cls.QUESTIONS.values())
 
     def run(self, **kw):
-        return tuple(kw.get(key, "") for key in self.FIELDS)
+        return tuple(kw.get(key, "") for key in self.QUESTIONS)
 
 
 class _Templates(_TextGroup):
@@ -61,6 +70,7 @@ class ArcFacadeQuestions(_Questions):
 
 
 class ArcReferenceQuestions(_Questions):
+    OPTIONAL = {"curve": "立面曲线与弧角"}
     FIELDS = {
         "gradient": "立面跨层渐变", "street": "街景人车树", "night": "夜间照明",
         "roof": "屋顶绿化", "ceiling": "室内顶棚构造",
@@ -87,18 +97,25 @@ class ArcMassingTemplates(_Templates):
                 ("elevation", "模型立面整体迁移", "填写后由这段系统词统一描述模型体块的立面与环境，跳过固定人车树补词。留空沿用原模板选择。"),
                 ("elevation_lead", "空白体块绘图前缀", "整体迁移时直接置于绘图词前。仅用于体块模型，有人工要求时跳过。"),
                 ("elevation_shared", "双塔共用立面模数", "可选的双塔立面系统词补充。复用体块组合判断，单体与楼群不使用。"),
+                ("curved", "曲面轮廓迁移", "已填写模型立面整体迁移、有明确曲线依据且无人工要求或底图人物约束时，改用此模板。"),
+                ("curved_lead", "曲面体块绘图前缀", "仅用于选中曲面模板的空白体块，留空则不加前缀。"),
+                ("curved_shared", "双塔曲面衔接", "仅在双塔选中曲面模板时追加到系统词，留空则不追加。"),
             )
         }
         return inputs
 
-    def run(self, elevation="", elevation_lead="", elevation_shared="", **kw):
+    def run(self, elevation="", elevation_lead="", elevation_shared="",
+            curved="", curved_lead="", curved_shared="", **kw):
         templates, = super().run(**kw)
-        if elevation and elevation.strip():
-            templates["elevation"] = elevation
-            if elevation_lead and elevation_lead.strip():
-                templates["elevation_lead"] = elevation_lead.strip()
-            if elevation_shared and elevation_shared.strip():
-                templates["elevation_shared"] = elevation_shared.strip()
+        for name, text, lead, shared in (("elevation", elevation, elevation_lead, elevation_shared),
+                                         ("curved", curved, curved_lead, curved_shared)):
+            if not (text and text.strip()):
+                continue
+            templates[name] = text
+            if lead and lead.strip():
+                templates[name + "_lead"] = lead.strip()
+            if shared and shared.strip():
+                templates[name + "_shared"] = shared.strip()
         return (templates,)
 
 

@@ -39,7 +39,8 @@ const LABELS = {
         "architecture": "建筑精模模板组", "massing": "建筑体块模板组",
         "spaces": "室内、景观与鸟瞰模板组", "photos": "实景照片模板组",
         "sketch_notes": "手绘与线稿补充词", "street_notes": "街景与首层补充词",
-        "gradient": "立面渐变判断", "street": "街景配景判断", "night": "时段与近景人物判断"
+        "gradient": "立面渐变判断", "street": "街景配景判断", "night": "时段与近景人物判断",
+        "curve": "立面曲线判断"
     },
     "ArcRenderPrompt": {
         "generated": "生成的绘图词", "ceiling": "参考顶棚描述", "figures": "人物复核",
