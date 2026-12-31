@@ -11,7 +11,7 @@ from .render import (restore_detail, roof_prompt, finish_prompt, guide_instructi
 from .instructions import prepare, finalize, figure_hint
 from .presets import PRESETS
 from .reference import prepare_reference
-from .style import Style, select, is_gradient
+from .style import Style, select, is_gradient, use_elevation
 
 
 def port(kind="STRING", *, lazy=False, tip=""):
@@ -48,6 +48,7 @@ class RenderPlan(NamedTuple):
     data: dict
     frames: bool = False
     direct: bool = False
+    towers: str = ""
 
 
 class ArcNode:
@@ -306,7 +307,7 @@ class ArcFacadeRoute(ArcNode):
         label = self.facade_type(facade)
         group = choice(towers, ("楼群", "单体", "双塔", "其他"))
         slot, ref, title = routes.resolve(scene.original, scene.data, label, group, scene.unfinished)
-        return RenderPlan(slot, ref, scene.data, scene.frames), title
+        return RenderPlan(slot, ref, scene.data, scene.frames, towers=group if slot == 1 else ""), title
 
 
 TEMPLATES = {
@@ -417,6 +418,11 @@ class ArcAdaptiveBrief(ArcDesignBrief):
             if pending:
                 return pending
             hint = self.people_hint(plan, request, people_mode, kw)
+            if use_elevation(plan, kw.get("massing"), kw.get("gradient")):
+                site = (kw.get("street_notes") or {}).get("site")
+                if site and not request.strip() and not hint.strip() and "street" in kw and kw["street"] is None:
+                    return ["street"]
+                return []
             plain = not is_gradient(kw.get("gradient"))
             if plain and level == "手绘草图" and not request.strip():
                 names.append("survey")
@@ -453,8 +459,11 @@ class ArcAdaptiveBrief(ArcDesignBrief):
                 )
         result = self.brief(plan, request, template, hint, kw.get("roof"))
         label = {"night": "夜景", "frames": "成排窗框", "gradient": "渐变立面",
-                 "openings": "已有开口"}.get(style.template, "常规")
+                 "openings": "已有开口", "elevation": "模型立面整体迁移"}.get(style.template, "常规")
         parts = [TEMPLATES[SLOTS[plan.slot]], label]
+        if (style.template == "elevation" and plan.towers == "双塔" and not request.strip()
+                and kw[group].get("elevation_shared")):
+            parts.append("双塔共用模数")
         if plan.data.get("线稿类型") == "手绘线稿":
             parts.append(plan.data["细分类型"])
         if request.strip():
@@ -578,7 +587,8 @@ class ArcRenderPrompt(ArcNode):
             mix = automatic_mix(plan.data, reference)
             return request, controls.color_strength(mix, manual_color_strength), denoise
         text, mix = finish_prompt(generated, plan.slot, plan.data, original, reference,
-                                  ceiling or "", request, figures, refine=scene_refinement)
+                                  ceiling or "", request, figures, refine=scene_refinement,
+                                  elevation=style is not None and style.template == "elevation")
         text = finalize(text, plan.slot, plan.data, request, figures)
         if plan.slot in (3, 6):
             text = guide_instruction(original, plan.data, request, text) + text

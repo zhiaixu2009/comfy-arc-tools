@@ -77,6 +77,12 @@ def is_gradient(answer):
     return bool(_GRADIENT.match(answer or ""))
 
 
+def use_elevation(plan, templates, gradient):
+    """A complete model-elevation brief needs no street-dependent routing."""
+    return (plan.slot == 1 and plan.data.get("线稿类型") in ("SU模型线稿", "照片底图")
+            and not is_gradient(gradient) and bool((templates or {}).get("elevation", "").strip()))
+
+
 @dataclass(frozen=True)
 class Style:
     """A lightweight decision shared by the image and prompt paths. Contains no tensors."""
@@ -170,6 +176,15 @@ def select(plan, key, templates, request="", figures="", survey="", gradient="",
                 extra = ("图2中可辨的小尺度行人只作配景。将以下观察写入环境段，按原位置和景深保留，"
                          "不前移、放大或增加人数。排除参考主楼的要求不涉及行人。\n" + distant)
     elif key == "massing":
+        if use_elevation(plan, templates, gradient):
+            # Read the whole elevation but do not condition the sampler on a second skyline.
+            lead = templates.get("elevation_lead", "") if auto and level == "体块模型" else ""
+            # Only a complete negative survey can enable optional background guidance.
+            # No individual street label implies a camera position or a framing element.
+            context = site.get("site", "") if free and _EMPTY_SITE.fullmatch(street or "") else ""
+            shared = templates.get("elevation_shared") if auto and plan.towers == "双塔" else ""
+            return _join(templates["elevation"], shared), Style(
+                plan.slot, "elevation", crop=free, prefix=lead, suffix=context)
         tinted = is_gradient(gradient)
         features = set(_STREET.findall(street or ""))
         if "人" in features and (street.count("人") != 1 or not _STREET_LABELS.fullmatch(street.strip())):
@@ -192,10 +207,13 @@ def select(plan, key, templates, request="", figures="", survey="", gradient="",
                                  if label in features))
                 pedestrians = "人" in features and bool(site.get("people"))
             suffix = _join(suffix, site.get("glass"))
-            if fine or _EMPTY_SITE.match(street or ""):
-                suffix = _join(suffix, site.get("site"))
             if tinted:
                 prefix = site.get("lobby")
+            if fine or _EMPTY_SITE.match(street or ""):
+                # A gradient lobby can already end with the full site paragraph.
+                context = site.get("site")
+                if context and not (prefix or "").rstrip().endswith(context.strip()):
+                    suffix = _join(suffix, context)
     elif key == "interior" and sketch:
         if drawing.get("interior"):
             # A connected survey is a separate text field, even when the answer is empty.

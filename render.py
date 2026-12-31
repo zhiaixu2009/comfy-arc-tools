@@ -730,7 +730,8 @@ def automatic_mix(scene, reference):
     return _photo_mix(reference) if scene.get("线稿类型") == "照片底图" else 0.5
 
 
-def finish_prompt(raw, index, scene, original, reference, ceiling="", request="", figures="", refine=False):
+def finish_prompt(raw, index, scene, original, reference, ceiling="", request="", figures="", refine=False,
+                  elevation=False):
     """Return (final rendering instruction, color-match strength).
 
     Recipe indices 0..9 correspond to the reviewed system prompt selection.
@@ -750,7 +751,9 @@ def finish_prompt(raw, index, scene, original, reference, ceiling="", request=""
     if automatic:
         if index == _DETAIL and scene.get("细分类型") == "精细模型" and scene.get("线稿类型") == "SU模型线稿":
             result = _detail_site(result, original)
-        result = _correct_details(result, raw, index, scene.get("细分类型") == "体块模型")
+        # The complete elevation brief defines its own lower floors, including opaque relief.
+        if not (index == _MASSING and elevation):
+            result = _correct_details(result, raw, index, scene.get("细分类型") == "体块模型")
         if index == _MASSING and scene.get('线稿类型') == '手绘线稿':
             result = resolve_ink(result)
         if figures and str(figures).strip().upper() not in ("", "NONE", "无"):

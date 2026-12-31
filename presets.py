@@ -77,6 +77,30 @@ class ArcMassingTemplates(_Templates):
         "gradient": "跨层渐变表皮", "podium": "塔群共用裙房",
     }
 
+    @classmethod
+    def INPUT_TYPES(cls):
+        inputs = super().INPUT_TYPES()
+        inputs["optional"] = {
+            name: ("STRING", {"default": "", "multiline": True, "dynamicPrompts": False,
+                              "placeholder": label, "tooltip": tip})
+            for name, label, tip in (
+                ("elevation", "模型立面整体迁移", "填写后由这段系统词统一描述模型体块的立面与环境，跳过固定人车树补词。留空沿用原模板选择。"),
+                ("elevation_lead", "空白体块绘图前缀", "整体迁移时直接置于绘图词前。仅用于体块模型，有人工要求时跳过。"),
+                ("elevation_shared", "双塔共用立面模数", "可选的双塔立面系统词补充。复用体块组合判断，单体与楼群不使用。"),
+            )
+        }
+        return inputs
+
+    def run(self, elevation="", elevation_lead="", elevation_shared="", **kw):
+        templates, = super().run(**kw)
+        if elevation and elevation.strip():
+            templates["elevation"] = elevation
+            if elevation_lead and elevation_lead.strip():
+                templates["elevation_lead"] = elevation_lead.strip()
+            if elevation_shared and elevation_shared.strip():
+                templates["elevation_shared"] = elevation_shared.strip()
+        return (templates,)
+
 
 class ArcSpaceTemplates(_Templates):
     FIELDS = {"interior": "室内", "landscape": "景观", "courtyard": "围合庭院", "aerial": "鸟瞰"}
