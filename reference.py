@@ -1,8 +1,10 @@
 """Prepare independent views of a design reference for analysis and sampling."""
 
 
-def curved_massing_base(base):
+def curved_massing_base(base, softening=0.5):
     """Ease planar corners for the sampler, retaining a finer scale at recesses."""
+    if softening <= 0:
+        return base
     import cv2
     import numpy as np
     import torch
@@ -12,10 +14,12 @@ def curved_massing_base(base):
         if channels != 3 or min(h, w) < 32:
             return frame
         # Measure in image-relative units, independently of the output resolution.
-        size = (max(1, round(w * 384 / max(w, h))), max(1, round(h * 384 / max(w, h))))
+        def scaled_size(edge):
+            return (max(1, round(w * edge / max(w, h))), max(1, round(h * edge / max(w, h))))
+
         pixels = frame.detach().float().cpu().numpy()
         rgb = np.clip(np.rint(pixels * 255), 0, 255).astype(np.uint8)
-        planes = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
+        planes = cv2.resize(rgb, scaled_size(384), interpolation=cv2.INTER_AREA)
         if np.ptp(planes, axis=2).mean() > 12:
             return frame
         # Preserve a model with already developed dark glazing or architectural linework.
@@ -26,6 +30,11 @@ def curved_massing_base(base):
         tone = cv2.cvtColor(core, cv2.COLOR_RGB2GRAY)
         if np.mean((tone > 32) & (tone < 230)) < .10 or tone.std() < 8:
             return frame
+        # Keep eligibility fixed. Change the spatial support, not the opacity of
+        # the original hard edges. Bound the work area for small external values.
+        if softening < .5:
+            planes = cv2.resize(rgb, scaled_size(192 / max(.25, softening)), interpolation=cv2.INTER_AREA)
+            core = cv2.medianBlur(planes, 21)
         fine = cv2.GaussianBlur(planes, (0, 0), .76)
         dark = cv2.erode(cv2.cvtColor(fine, cv2.COLOR_RGB2GRAY),
                          cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)))
@@ -36,7 +45,8 @@ def curved_massing_base(base):
         blend = fine * retain + volume * (1 - retain)
         result = (blend * .935 + fine * .065).astype(np.uint8)
         resized = cv2.resize(result, (w, h), interpolation=cv2.INTER_CUBIC)
-        return torch.from_numpy(resized).float().div_(255).to(frame)
+        output = torch.from_numpy(resized).float().div_(255).to(frame)
+        return frame.lerp(output, softening / .25) if softening < .25 else output
 
     frames = list(base)
     result = [soften(frame) for frame in frames]

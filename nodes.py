@@ -57,7 +57,7 @@ class ArcNode:
 
 
 class ArcInputControl(ArcNode):
-    DESCRIPTION = "统一设置参考图、底图分类、成图分辨率、采样和用户提示词。关闭提示词优化时，直接使用输入原文。"
+    DESCRIPTION = "统一设置参考图、底图分类、体块保形、成图分辨率、采样和用户提示词。关闭提示词优化时，直接使用输入原文。"
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -78,11 +78,13 @@ class ArcInputControl(ArcNode):
                 "tooltip": "分辨率。成图长边为高 2560、中 2048、低 1536 像素。与采样步数和风格参考图尺寸独立。"}),
             "people_mode": ("BOOLEAN", {"default": True, "label_on": "保留底图人物", "label_off": "按原分支处理",
                 "tooltip": "开启时按场景识别并保留底图人物。关闭时沿用原分支的人物处理方式。提示词直通时跳过识别。"}),
+            "shape_strength": (list(controls.SOFTENING), {"default": "中",
+                "tooltip": "体块保形强度。高不柔化，中柔化 0.25，低柔化 0.5。仅调节曲面迁移时适合柔化的白模边缘，不改变采样降噪。"}),
         }}
 
-    RETURN_TYPES = ("INT", "FLOAT", "STRING", "INT", "FLOAT", "STRING", "BOOLEAN", "INT", "COMBO")
+    RETURN_TYPES = ("INT", "FLOAT", "STRING", "INT", "FLOAT", "STRING", "BOOLEAN", "INT", "COMBO", "FLOAT")
     RETURN_NAMES = ("参考图增强强度", "参考图颜色校正", "底图控制", "末次采样步数", "构图保护设定",
-                    "用户提示词", "提示词优化开关", "成图长边", "人物处理方式")
+                    "用户提示词", "提示词优化开关", "成图长边", "人物处理方式", "体块边缘柔化")
     run = staticmethod(controls.values)
 
 
@@ -390,6 +392,7 @@ class ArcAdaptiveBrief(ArcDesignBrief):
                     "night": port(lazy=True, tip="时段判断，回答夜景或其他。可用竖线追加近景人物观察，无明确近景人物填无。"),
                     **{k: common[k] for k in ("roof", "figures", "boxes")},
                     "curve": port(lazy=True, tip="仅在自动模型立面迁移时复核参考图的曲线与弧角，回答有或无。"),
+                    "facade_survey": port(lazy=True, tip="整体迁移时一次判断立面曲线和取景范围，替代分开提问。"),
                 }}
 
     RETURN_TYPES = ArcDesignBrief.RETURN_TYPES + ("ARC_STYLE", "STRING")
@@ -422,6 +425,8 @@ class ArcAdaptiveBrief(ArcDesignBrief):
             if use_elevation(plan, kw.get("massing"), kw.get("gradient")):
                 if request.strip() or hint.strip():
                     return []
+                if "facade_survey" in kw and (kw["massing"].get("curved") or (kw.get("street_notes") or {}).get("site")):
+                    return ["facade_survey"] if kw["facade_survey"] is None else []
                 if (kw.get("street_notes") or {}).get("site"):
                     names.append("street")
                 if kw["massing"].get("curved"):
@@ -444,7 +449,7 @@ class ArcAdaptiveBrief(ArcDesignBrief):
             plan, SLOTS[plan.slot], kw.get(group) or {}, request, hint,
             survey=kw.get("survey"), gradient=kw.get("gradient"), street=kw.get("street"),
             night=kw.get("night"), sketch_notes=kw.get("sketch_notes"), street_notes=kw.get("street_notes"),
-            curve=kw.get("curve"))
+            curve=kw.get("curve"), facade_survey=kw.get("facade_survey"))
         # Scope each observation to its source, before the two-image prompt is composed.
         light, separator, _ = (kw.get("night") or "").partition("|")
         if (plan.slot == 0 and style.template == "architecture" and not request.strip() and not hint
@@ -539,11 +544,39 @@ class ArcReferenceViews(ArcNode):
             sample = sample[:, start:start + width, start:start + width, :]
             note += " · 手绘体块局部材质取样"
         render_base = base
-        if slot == 1 and getattr(style, "curved", False):
+        if slot == 1 and getattr(style, "curved", False) and style.inline_softening:
             render_base = curved_massing_base(base)
             note += " · 白模转角柔化" if render_base is not base else " · 沿用原底图"
         note = "\n".join(x for x in (selection, note) if x)
         return analysis, sample, edge, score, level, note, render_base
+
+
+class ArcMassingEdges(ArcNode):
+    DESCRIPTION = "只处理送入采样器的曲面体块白模。单独调节柔化时，识别、选词和双图反推可继续使用缓存。"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "base": port("IMAGE", tip="接渲染底图选择的原始输出。"),
+            "style": port("ARC_STYLE", tip="接自适应选词的参考策略。"),
+            "softening": port("FLOAT", tip="接输入控制的体块边缘柔化。0 为关闭，最大 0.5。"),
+        }, "optional": {"selection": port(tip="可接双路参考图的执行说明。")}}
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("采样底图", "执行说明")
+
+    def run(self, base, style, softening, selection=""):
+        if style.slot != 1 or not style.curved:
+            return base, selection
+        amount = max(0.0, min(.5, softening))
+        image = curved_massing_base(base, amount)
+        if not amount:
+            status = "保形高 · 不柔化"
+        elif image is base:
+            status = "底图保护 · 沿用原底图"
+        else:
+            status = f"白模边缘柔化 {amount:g}"
+        return image, " · ".join(x for x in (selection, status) if x)
 
 
 def resolve_framing(steps, framing, plan, original, request):
@@ -642,7 +675,7 @@ NODES = {
     ArcDesignImage: "渲染底图选择", ArcFacadeRoute: "场景与立面分流",
     ArcDesignBrief: "场景模板与用户要求", ArcRenderPrompt: "绘图提示词与调色",
     ArcRenderQuality: "采样步数",
-    ArcAdaptiveBrief: "自适应选词与参考策略", ArcReferenceViews: "双路参考图",
+    ArcAdaptiveBrief: "自适应选词与参考策略", ArcReferenceViews: "双路参考图", ArcMassingEdges: "体块边缘处理",
     **PRESETS,
 }
 NODE_CLASS_MAPPINGS = {cls.__name__: cls for cls in NODES}

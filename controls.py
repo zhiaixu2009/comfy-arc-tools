@@ -8,16 +8,17 @@ DESIGNS = {"自动识别": -1, "建筑设计": 0, "室内设计": 1, "景观设�
 DRAWINGS = {"自动识别": -1, "手绘线稿": 0, "体块线稿": 1, "精细线稿": 2, "真实照片": 3}
 QUALITY = {"高": 16, "中": 12, "低": 8}
 FRAMING = {"自动": -1.0, "高": 0.94, "中": 0.96, "低": 1.0}
+SOFTENING = {"高": 0.0, "中": 0.25, "低": 0.5}
 RESOLUTION = {"高": 2560, "中": 2048, "低": 1536}
 PEOPLE_MODES = ("识别底图人物", "沿用原分支")
 
 
 def values(enhancement, correction, design_type, drawing_type, quality="中", protect_framing="自动",
-           optimize_prompt=True, user_prompt="", resolution="高", people_mode=True):
+           optimize_prompt=True, user_prompt="", resolution="高", people_mode=True, shape_strength="中"):
     control = {"design_type": DESIGNS[design_type], "drawing_type": DRAWINGS[drawing_type]}
     return (ENHANCEMENT[enhancement], CORRECTION[correction], json.dumps(control),
             QUALITY[quality], FRAMING[protect_framing], user_prompt, optimize_prompt, RESOLUTION[resolution],
-            PEOPLE_MODES[0] if people_mode else PEOPLE_MODES[1])
+            PEOPLE_MODES[0] if people_mode else PEOPLE_MODES[1], SOFTENING[shape_strength])
 
 
 def parse(control):
@@ -87,6 +88,7 @@ def project_constants(request):
 
     ports = {"ArcDesignInput": {"manual_control": 2, "optimize_prompt": 6},
              "ArcReferenceViews": {"manual_edge": 0}, "ArcAdaptiveBrief": {"request": 5, "people_mode": 8},
+             "ArcMassingEdges": {"softening": 9},
              "ArcRenderPrompt": {"manual_color_strength": 1, "steps": 3, "framing": 4, "request": 5},
              "KSampler": {"steps": 3},
              "Flux3KleinConfigPreparer_EditUtils": {"ref_longest_edge": 7}}

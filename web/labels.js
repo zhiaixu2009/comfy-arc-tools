@@ -12,7 +12,8 @@ const LABELS = {
     "ArcInputControl": {
         "enhancement": "参考图增强强度", "correction": "参考图颜色校正",
         "design_type": "底图设计类型", "drawing_type": "底图线稿类型",
-        "user_prompt": "用户提示词", "resolution": "分辨率", "people_mode": "保留底图人物"
+        "user_prompt": "用户提示词", "resolution": "分辨率", "people_mode": "保留底图人物",
+        "shape_strength": "体块保形强度"
     },
     "ArcDesignInput": {
         "target": "场景类型", "preparation": "底图预处理", "image": "原始底图",
@@ -40,7 +41,10 @@ const LABELS = {
         "spaces": "室内、景观与鸟瞰模板组", "photos": "实景照片模板组",
         "sketch_notes": "手绘与线稿补充词", "street_notes": "街景与首层补充词",
         "gradient": "立面渐变判断", "street": "街景配景判断", "night": "时段与近景人物判断",
-        "curve": "立面曲线判断"
+        "curve": "立面曲线判断", "facade_survey": "立面曲线与场地判断"
+    },
+    "ArcMassingEdges": {
+        "base": "渲染底图", "softening": "体块边缘柔化", "selection": "参考图执行说明"
     },
     "ArcRenderPrompt": {
         "generated": "生成的绘图词", "ceiling": "参考顶棚描述", "figures": "人物复核",
